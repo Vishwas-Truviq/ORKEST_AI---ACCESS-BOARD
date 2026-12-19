@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from threading import RLock
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
@@ -11,6 +12,15 @@ from .security import (
     is_valid_code_format,
     validate_pepper,
     verify_audit_chain,
+)
+
+
+class DuplicateRequestError(Exception):
+    """An issuance request id was already used; the earlier code exists and must be found in the code list."""
+
+
+DUPLICATE_REQUEST_MESSAGE = (
+    "This issuance request already created a code. Find it in the code list; revoke and reissue if necessary."
 )
 
 
@@ -48,7 +58,8 @@ class Repository(Protocol):
     def list_installations(self, search: str = "", status: str = "", client_id: str = "") -> list[dict[str, Any]]: ...
     def revoke_installation(self, inst_id: str, reason: str, actor: dict[str, str]) -> dict[str, Any] | None: ...
     def list_audit(self, search: str = "", action: str = "", limit: int = 100, offset: int = 0) -> dict[str, Any]: ...
-    def activate_code(self, req: dict[str, Any]) -> dict[str, Any]: ...
+    def activate_code(self, req: dict[str, Any], *, distribution: str | None = None) -> dict[str, Any]: ...
+    def distribution_grant(self, activation_id: str) -> dict[str, Any]: ...
 
 
 class InMemoryRepository:
@@ -62,6 +73,7 @@ class InMemoryRepository:
         self.packs: dict[str, dict[str, Any]] = {}
         self.capabilities: dict[str, dict[str, Any]] = {}
         self.codes: dict[str, dict[str, Any]] = {}
+        self._code_lock = RLock()
         self.code_caps: dict[str, list[str]] = {}
         self.installations: dict[str, dict[str, Any]] = {}
         self.audit_logs: list[dict[str, Any]] = []
@@ -299,6 +311,7 @@ class InMemoryRepository:
             "client_id": row["client_id"],
             "client_name": client.get("name", "Unknown Client"),
             "code_prefix": row["code_prefix"],
+            "release_profile": row.get("release_profile", "default"),
             "max_installations": row["max_installations"],
             "used_installations": row["used_installations"],
             "status": _code_status(row, now),
@@ -323,6 +336,13 @@ class InMemoryRepository:
         return sorted(out, key=lambda r: r["created_at"], reverse=True)
 
     def create_code(self, data: dict[str, Any], actor: dict[str, str]) -> dict[str, Any]:
+        with self._code_lock:
+            return self._create_code(data, actor)
+
+    def _create_code(self, data: dict[str, Any], actor: dict[str, str]) -> dict[str, Any]:
+        request_id = data.get("request_id")
+        if request_id and any(row.get("request_id") == request_id for row in self.codes.values()):
+            raise DuplicateRequestError(DUPLICATE_REQUEST_MESSAGE)
         client = self.clients.get(data["client_id"])
         if not client:
             raise ValueError("Selected business client was not found.")
@@ -333,7 +353,7 @@ class InMemoryRepository:
             raise ValueError("Select at least one capability.")
         for cid in cap_ids:
             cap = self.capabilities.get(cid)
-            if not cap or not cap["is_active"]:
+            if not cap or not cap["is_active"] or not self.packs.get(cap["pack_id"], {}).get("is_active"):
                 raise ValueError("One or more selected capabilities are invalid or inactive.")
         raw_code = generate_access_code()
         now = self.clock()
@@ -342,6 +362,8 @@ class InMemoryRepository:
             "client_id": data["client_id"],
             "code_prefix": raw_code[:10],
             "code_hash": hash_access_code(raw_code, self.pepper),
+            "release_profile": data.get("release_profile", "default"),
+            "request_id": request_id,
             "max_installations": data["max_installations"],
             "used_installations": 0,
             "expires_at": now + timedelta(days=data["expires_in_days"]),
@@ -460,7 +482,11 @@ class InMemoryRepository:
             ]
         return {"chain": chain, "entries": rows[offset : offset + limit]}
 
-    def activate_code(self, req: dict[str, Any]) -> dict[str, Any]:
+    def activate_code(self, req: dict[str, Any], *, distribution: str | None = None) -> dict[str, Any]:
+        with self._code_lock:
+            return self._activate_code(req, distribution=distribution)
+
+    def _activate_code(self, req: dict[str, Any], *, distribution: str | None = None) -> dict[str, Any]:
         raw_code = req.get("code", "")
         machine_id = req.get("machine_id", "").strip()
         if not is_valid_code_format(raw_code) or not machine_id:
@@ -492,7 +518,7 @@ class InMemoryRepository:
         now = self.clock()
         client = self.clients.get(code_row["client_id"])
         status = _code_status(code_row, now)
-        if status != "active" or not client or client["status"] != "active":
+        if (status != "active" and not (distribution and status == "exhausted")) or not client or client["status"] != "active":
             reason = "client_suspended" if (client and client["status"] != "active") else status
             self._append_audit(
                 actor_type="cli",
@@ -510,7 +536,7 @@ class InMemoryRepository:
             (i for i in self.installations.values() if i["code_id"] == code_row["id"] and i["machine_id"] == machine_id),
             None,
         )
-        if dup:
+        if dup and not distribution:
             self._append_audit(
                 actor_type="cli",
                 actor_id=machine_id,
@@ -521,6 +547,36 @@ class InMemoryRepository:
                 details={"reason": "duplicate_machine", "code_prefix": code_row["code_prefix"]},
             )
             raise PermissionError("This access code is not valid.")
+
+        caps = []
+        for cid in self.code_caps.get(code_row["id"], []):
+            cap = self.capabilities.get(cid)
+            if not cap or not cap["is_active"]:
+                raise PermissionError("This access code is not valid.")
+            pack = self.packs.get(cap["pack_id"])
+            if not pack or not pack["is_active"]:
+                raise PermissionError("This access code is not valid.")
+            caps.append({
+                "pack_slug": pack["slug"],
+                "pack_name": pack["name"],
+                "capability_slug": cap["slug"],
+                "capability_name": cap["name"],
+            })
+
+        if not caps:
+            raise PermissionError("This access code is not valid.")
+
+        if distribution:
+            if dup and dup["status"] != "active":
+                raise PermissionError("This access code is not valid.")
+            if not dup and status != "active":
+                raise PermissionError("This access code is not valid.")
+            actual = sorted(f'{cap["pack_slug"]}/{cap["capability_slug"]}' for cap in caps)
+            if distribution == "commit" and actual != sorted(req.get("expected_capabilities") or []):
+                raise PermissionError("This access code is not valid.")
+            if distribution == "preview" or dup:
+                return {"activation_id": dup["id"] if dup else None, "client": {"id": client["id"], "name": client["name"]},
+                        "capabilities": caps, "expires_at": code_row["expires_at"], "profile": code_row.get("release_profile", "default")}
 
         code_row["used_installations"] += 1
         inst = {
@@ -538,21 +594,6 @@ class InMemoryRepository:
         }
         self.installations[inst["id"]] = inst
 
-        caps = []
-        for cid in self.code_caps.get(code_row["id"], []):
-            cap = self.capabilities.get(cid)
-            if not cap or not cap["is_active"]:
-                continue
-            pack = self.packs.get(cap["pack_id"])
-            if not pack or not pack["is_active"]:
-                continue
-            caps.append({
-                "pack_slug": pack["slug"],
-                "pack_name": pack["name"],
-                "capability_slug": cap["slug"],
-                "capability_name": cap["name"],
-            })
-
         self._append_audit(
             actor_type="cli",
             actor_id=machine_id,
@@ -566,6 +607,26 @@ class InMemoryRepository:
             "activation_id": inst["id"],
             "client": {"id": client["id"], "name": client["name"]},
             "capabilities": caps,
+            "profile": code_row.get("release_profile", "default"),
             "expires_at": code_row["expires_at"],
             "distribution": {"registry_host": None, "repositories": [], "manifest_ready": False},
         }
+
+    def distribution_grant(self, activation_id: str) -> dict[str, Any]:
+        inst = self.installations.get(activation_id)
+        if not inst or inst["status"] != "active":
+            raise PermissionError("Inactive installation.")
+        code = self.codes.get(inst["code_id"])
+        client = self.clients.get(inst["client_id"])
+        if not code or _code_status(code, self.clock()) in ("revoked", "expired") or not client or client["status"] != "active":
+            raise PermissionError("Inactive installation.")
+        capabilities = []
+        for cid in self.code_caps.get(code["id"], []):
+            cap = self.capabilities.get(cid)
+            pack = self.packs.get(cap["pack_id"]) if cap else None
+            if not cap or not cap["is_active"] or not pack or not pack["is_active"]:
+                raise PermissionError("Inactive capability.")
+            capabilities.append(f'{pack["slug"]}/{cap["slug"]}')
+        if not capabilities:
+            raise PermissionError("Inactive capability.")
+        return {"client_id": client["id"], "capabilities": sorted(capabilities), "expires_at": code["expires_at"], "profile": code.get("release_profile", "default")}

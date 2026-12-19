@@ -30,11 +30,14 @@ export function DashboardTab({ token, onNavigate }: DashboardTabProps) {
     void load();
   }, [load]);
 
-  if (loading) return <p>Loading overview...</p>;
+  if (loading) return <p role="status">Loading overview...</p>;
   if (error) {
     return (
-      <div className="alert alert-error" role="alert">
-        {error}
+      <div className="alert alert-error" role="alert" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
+        <span>{error}</span>
+        <button type="button" className="btn btn-sm" onClick={() => void load()}>
+          Try Again
+        </button>
       </div>
     );
   }
@@ -89,7 +92,7 @@ export function DashboardTab({ token, onNavigate }: DashboardTabProps) {
         {data.recent_audit.length === 0 ? (
           <p style={{ color: 'var(--ink-secondary)', margin: 0 }}>No activity recorded yet.</p>
         ) : (
-          <div className="table-wrap">
+          <div className="table-wrap" role="region" aria-label="Recent audit activity">
             <table>
               <thead>
                 <tr>
@@ -102,10 +105,14 @@ export function DashboardTab({ token, onNavigate }: DashboardTabProps) {
               <tbody>
                 {data.recent_audit.map((entry) => (
                   <tr key={entry.id}>
-                    <td>{new Date(entry.created_at).toLocaleString()}</td>
+                    <td title={entry.created_at}>{new Date(entry.created_at).toLocaleString()}</td>
                     <td>{entry.actor_label || entry.actor_type}</td>
-                    <td>{entry.action}</td>
-                    <td>{JSON.stringify(entry.details)}</td>
+                    <td>
+                      <code>{entry.action}</code>
+                    </td>
+                    <td>
+                      <code>{JSON.stringify(entry.details)}</code>
+                    </td>
                   </tr>
                 ))}
               </tbody>

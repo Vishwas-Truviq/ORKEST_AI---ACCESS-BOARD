@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import time
+from threading import RLock
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,6 +24,11 @@ def generate_access_code() -> str:
     raw = secrets.token_bytes(32)
     token = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
     return f"ork_{token}"
+
+
+def opaque_id(value: str, secret: str) -> str:
+    """Keyed, truncated digest used in logs so events can be correlated without exposing the value."""
+    return hmac.new(secret.encode("utf-8"), str(value).encode("utf-8"), hashlib.sha256).hexdigest()[:12]
 
 
 def is_valid_code_format(code: str) -> bool:
@@ -101,6 +107,7 @@ class _Window:
 class _FailState:
     count: int
     locked_until: float
+    expires: float = 0.0
 
 
 class RateLimiter:
@@ -122,30 +129,50 @@ class RateLimiter:
         self.clock = clock
         self._hits: dict[str, _Window] = {}
         self._fails: dict[str, _FailState] = {}
+        self._lock = RLock()
+        self._max_keys = 10000
+
+    def _prune(self, now: float) -> None:
+        self._hits = {key: value for key, value in self._hits.items() if value.start + self.window_seconds > now}
+        self._fails = {key: value for key, value in self._fails.items() if value.expires > now or value.locked_until > now}
 
     def allow(self, key: str) -> bool:
-        now = self.clock()
-        fail = self._fails.get(key)
-        if fail and fail.locked_until > now:
-            return False
-        win = self._hits.get(key)
-        if not win or (win.start + self.window_seconds) <= now:
-            self._hits[key] = _Window(start=now, count=1)
-            return True
-        win.count += 1
-        return win.count <= self.limit
+        with self._lock:
+            now = self.clock()
+            if len(self._hits) >= self._max_keys or len(self._fails) >= self._max_keys:
+                self._prune(now)
+                if key not in self._hits and len(self._hits) >= self._max_keys:
+                    return False
+            fail = self._fails.get(key)
+            if fail and fail.locked_until > now:
+                return False
+            win = self._hits.get(key)
+            if not win or (win.start + self.window_seconds) <= now:
+                self._hits[key] = _Window(start=now, count=1)
+                return True
+            win.count += 1
+            return win.count <= self.limit
 
     def record_failure(self, key: str) -> None:
-        now = self.clock()
-        fail = self._fails.get(key) or _FailState(count=0, locked_until=0.0)
-        fail.count += 1
-        if fail.count >= self.fail_limit:
-            fail.locked_until = now + self.lock_seconds
-            fail.count = 0
-        self._fails[key] = fail
+        with self._lock:
+            now = self.clock()
+            if len(self._fails) >= self._max_keys:
+                self._prune(now)
+                if key not in self._fails and len(self._fails) >= self._max_keys:
+                    return
+            fail = self._fails.get(key)
+            if not fail or (fail.expires <= now and fail.locked_until <= now):
+                fail = _FailState(count=0, locked_until=0.0)
+            fail.expires = now + self.lock_seconds
+            fail.count += 1
+            if fail.count >= self.fail_limit:
+                fail.locked_until = now + self.lock_seconds
+                fail.count = 0
+            self._fails[key] = fail
 
     def record_success(self, key: str) -> None:
-        self._fails.pop(key, None)
+        with self._lock:
+            self._fails.pop(key, None)
 
 
 def verify_supabase_jwt(token: str, *, supabase_url: str, jwt_secret: str) -> dict[str, Any]:
@@ -158,6 +185,9 @@ def verify_supabase_jwt(token: str, *, supabase_url: str, jwt_secret: str) -> di
     unverified_header = jwt.get_unverified_header(token)
     alg = unverified_header.get("alg", "")
 
+    if not supabase_url:
+        raise ValueError("SUPABASE_URL is not configured.")
+    issuer = supabase_url.rstrip("/") + "/auth/v1"
     if alg == "HS256":
         if not jwt_secret:
             raise ValueError("SUPABASE_JWT_SECRET is not configured.")
@@ -166,6 +196,8 @@ def verify_supabase_jwt(token: str, *, supabase_url: str, jwt_secret: str) -> di
             jwt_secret,
             algorithms=["HS256"],
             audience="authenticated",
+            issuer=issuer,
+            options={"require": ["exp", "sub", "iss", "aud"]},
         )
 
     if alg in ("RS256", "ES256") and supabase_url:
@@ -177,6 +209,8 @@ def verify_supabase_jwt(token: str, *, supabase_url: str, jwt_secret: str) -> di
             signing_key.key,
             algorithms=[alg],
             audience="authenticated",
+            issuer=issuer,
+            options={"require": ["exp", "sub", "iss", "aud"]},
         )
 
     raise ValueError("Unsupported token algorithm or missing Supabase configuration.")

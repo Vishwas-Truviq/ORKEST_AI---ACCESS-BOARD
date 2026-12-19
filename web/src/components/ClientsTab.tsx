@@ -226,13 +226,29 @@ export function ClientsTab({ token }: ClientsTabProps) {
         </div>
 
         {loading ? (
-          <p>Loading business clients...</p>
+          <p role="status">Loading business clients...</p>
         ) : clients.length === 0 ? (
-          <p style={{ color: 'var(--ink-secondary)', margin: 0 }}>
-            No business clients match your search. Click &quot;Add Business Client&quot; to create one.
-          </p>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
+            <p style={{ color: 'var(--ink-secondary)', margin: 0 }}>
+              {search || statusFilter
+                ? 'No business clients match the current filter.'
+                : 'No business clients exist yet. Click "Add Business Client" to create one.'}
+            </p>
+            {(search || statusFilter) && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setSearch('');
+                  setStatusFilter('');
+                }}
+              >
+                Clear Filters
+              </button>
+            )}
+          </div>
         ) : (
-          <div className="table-wrap">
+          <div className="table-wrap" role="region" aria-label="Business clients list">
             <table>
               <thead>
                 <tr>
@@ -257,15 +273,21 @@ export function ClientsTab({ token }: ClientsTabProps) {
                     <td>
                       <span className={`status-pill status-${c.status}`}>{c.status}</span>
                     </td>
-                    <td>{new Date(c.created_at).toLocaleDateString()}</td>
+                    <td title={c.created_at}>{new Date(c.created_at).toLocaleDateString()}</td>
                     <td>
                       <div className="toolbar" style={{ marginBottom: 0 }}>
-                        <button type="button" className="btn btn-sm" onClick={() => openEdit(c)}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          aria-label={`Edit client ${c.name}`}
+                          onClick={() => openEdit(c)}
+                        >
                           Edit
                         </button>
                         <button
                           type="button"
                           className={`btn btn-sm ${c.status === 'active' ? 'btn-danger' : ''}`}
+                          aria-label={`${c.status === 'active' ? 'Suspend' : 'Reactivate'} client ${c.name}`}
                           onClick={() => setConfirmClient(c)}
                         >
                           {c.status === 'active' ? 'Suspend' : 'Reactivate'}

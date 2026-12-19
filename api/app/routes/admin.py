@@ -3,7 +3,9 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from ..deps import get_repo, require_admin
-from ..repository import Repository
+from ..config import Settings, get_settings
+from ..distribution import selected_capabilities, release_profiles
+from ..repository import DuplicateRequestError, Repository
 from ..schemas import (
     AccessCodeCreated,
     AccessCodeCreate,
@@ -144,16 +146,42 @@ def list_codes(
     return repo.list_codes(search=search, status=status_filter, client_id=client_id)
 
 
+@router.post("/distribution/profiles")
+def list_distribution_profiles(
+    body: AccessCodeCreate,
+    user: AdminUser = Depends(require_admin),
+    repo: Repository = Depends(get_repo),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    if not settings.distribution_service_token:
+        return {"configured": False, "profiles": []}
+    try:
+        return {"configured": True, "profiles": release_profiles(settings, selected_capabilities(repo, body.capability_ids))}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
 @router.post("/codes", response_model=AccessCodeCreated, status_code=status.HTTP_201_CREATED)
 def create_code(
     body: AccessCodeCreate,
     user: AdminUser = Depends(require_admin),
     repo: Repository = Depends(get_repo),
+    settings: Settings = Depends(get_settings),
 ) -> dict:
     try:
+        if settings.distribution_service_token:
+            profiles = release_profiles(settings, selected_capabilities(repo, body.capability_ids))
+            if not any(profile["profile"] == body.release_profile for profile in profiles):
+                raise ValueError("No verified release matches the selected capabilities and provider profile.")
         return repo.create_code(body.model_dump(), _actor(user))
+    except DuplicateRequestError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.post("/codes/{code_id}/revoke", response_model=AccessCodeOut)

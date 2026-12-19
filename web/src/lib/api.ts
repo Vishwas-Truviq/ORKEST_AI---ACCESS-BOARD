@@ -1,6 +1,7 @@
 import type {
   AccessCode,
   AccessCodeCreated,
+  ReleaseProfile,
   AuditListResponse,
   BusinessClient,
   DashboardData,
@@ -62,17 +63,21 @@ export const api = {
     if (status) qs.set('status', status);
     return request<AccessCode[]>(token, `/api/v1/admin/codes?${qs.toString()}`);
   },
+  releaseProfiles: (token: string, payload: { client_id: string; capability_ids: string[] }, signal?: AbortSignal) =>
+    request<{ configured: boolean; profiles: ReleaseProfile[] }>(token, '/api/v1/admin/distribution/profiles',
+      { method: 'POST', body: JSON.stringify(payload), signal }),
   createCode: (
     token: string,
-    payload: { client_id: string; capability_ids: string[]; max_installations: number; expires_in_days: number },
+    payload: { client_id: string; capability_ids: string[]; max_installations: number; expires_in_days: number; release_profile: string; request_id: string },
   ) => request<AccessCodeCreated>(token, '/api/v1/admin/codes', { method: 'POST', body: JSON.stringify(payload) }),
   revokeCode: (token: string, id: string, reason: string) =>
     request<AccessCode>(token, `/api/v1/admin/codes/${id}/revoke`, { method: 'POST', body: JSON.stringify({ reason }) }),
 
-  listInstallations: (token: string, search = '', status = '') => {
+  listInstallations: (token: string, search = '', status = '', clientId = '') => {
     const qs = new URLSearchParams();
     if (search) qs.set('search', search);
     if (status) qs.set('status', status);
+    if (clientId) qs.set('client_id', clientId);
     return request<Installation[]>(token, `/api/v1/admin/installations?${qs.toString()}`);
   },
   revokeInstallation: (token: string, id: string, reason: string) =>

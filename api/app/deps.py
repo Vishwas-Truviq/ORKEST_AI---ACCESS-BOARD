@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import logging
+
 from fastapi import Depends, HTTPException, Request, status
 
 from .config import Settings, get_settings
 from .repository import Repository
 from .schemas import AdminUser
-from .security import RateLimiter, verify_supabase_jwt
+from .security import RateLimiter, opaque_id, verify_supabase_jwt
+
+log = logging.getLogger("orkest.board")
 
 
 def get_repo(request: Request) -> Repository:
@@ -28,17 +32,20 @@ def require_admin(request: Request, settings: Settings = Depends(get_settings)) 
             jwt_secret=settings.supabase_jwt_secret,
         )
     except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=f"Invalid session: {exc}") from exc
+        log.warning("admin.denied reason=invalid_session kind=%s", type(exc).__name__)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session.") from exc
 
-    email = str(claims.get("email", "")).lower()
-    sub = str(claims.get("sub", ""))
-    app_meta = claims.get("app_metadata") or {}
-    role = str(app_meta.get("role", "")).lower()
-
+    email = claims.get("email")
+    sub = claims.get("sub")
+    app_meta = claims.get("app_metadata")
+    role = app_meta.get("role") if isinstance(app_meta, dict) else None
+    if not isinstance(sub, str) or not sub.strip():
+        raise HTTPException(status_code=401, detail="Invalid session.")
+    if not isinstance(email, str) or not email.strip():
+        raise HTTPException(status_code=403, detail="Administrator access required.")
+    email = email.strip().lower()
     allowed_emails = settings.admin_email_set
-    if allowed_emails and email not in allowed_emails and role != "admin":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator access required.")
-    if not allowed_emails and role and role != "admin":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator access required.")
-
-    return AdminUser(id=sub or email or "admin", email=email or "admin")
+    if role != "admin" or (allowed_emails and email not in allowed_emails):
+        log.warning("admin.denied reason=not_authorized subject=%s", opaque_id(sub, settings.access_code_pepper))
+        raise HTTPException(status_code=403, detail="Administrator access required.")
+    return AdminUser(id=sub, email=email)

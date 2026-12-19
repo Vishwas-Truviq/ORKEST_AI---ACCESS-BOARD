@@ -84,13 +84,29 @@ export function InstallationsTab({ token }: InstallationsTabProps) {
         </div>
 
         {loading ? (
-          <p>Loading installations...</p>
+          <p role="status">Loading installations...</p>
         ) : items.length === 0 ? (
-          <p style={{ color: 'var(--ink-secondary)', margin: 0 }}>
-            No installations have been activated yet.
-          </p>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
+            <p style={{ color: 'var(--ink-secondary)', margin: 0 }}>
+              {search || statusFilter
+                ? 'No installations match the current filter.'
+                : 'No installations have been activated yet.'}
+            </p>
+            {(search || statusFilter) && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setSearch('');
+                  setStatusFilter('');
+                }}
+              >
+                Clear Filters
+              </button>
+            )}
+          </div>
         ) : (
-          <div className="table-wrap">
+          <div className="table-wrap" role="region" aria-label="Installations list">
             <table>
               <thead>
                 <tr>
@@ -123,12 +139,13 @@ export function InstallationsTab({ token }: InstallationsTabProps) {
                     <td>
                       <span className={`status-pill status-${inst.status}`}>{inst.status}</span>
                     </td>
-                    <td>{new Date(inst.activated_at).toLocaleString()}</td>
+                    <td title={inst.activated_at}>{new Date(inst.activated_at).toLocaleString()}</td>
                     <td>
                       {inst.status === 'active' ? (
                         <button
                           type="button"
                           className="btn btn-sm btn-danger"
+                          aria-label={`Revoke installation on ${inst.hostname || inst.machine_id} for ${inst.client_name}`}
                           onClick={() => setRevokeTarget(inst)}
                         >
                           Revoke
@@ -148,7 +165,7 @@ export function InstallationsTab({ token }: InstallationsTabProps) {
       <ConfirmDialog
         open={revokeTarget !== null}
         title="Revoke Installation"
-        message={`Revoke installation on "${revokeTarget?.hostname || revokeTarget?.machine_id}" for "${revokeTarget?.client_name}"?`}
+        message={`Revoking the installation on "${revokeTarget?.hostname || revokeTarget?.machine_id}" for "${revokeTarget?.client_name}" invalidates future registry grant checks for this machine. Already running instances are not forcibly stopped.`}
         confirmLabel="Revoke Installation"
         requireReason
         onConfirm={(reason) => (revokeTarget ? handleRevoke(revokeTarget, reason) : undefined)}

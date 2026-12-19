@@ -19,7 +19,15 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = 10
     rate_limit_fail_limit: int = 5
     rate_limit_lock_seconds: int = 900
-    trust_proxy: bool = True
+    trust_proxy: bool = False
+    # Activation rate limits are counted inside each API process. With more than one replica the effective quota
+    # is limit x replicas unless an ingress-level shared limit exists. Declare the replica count so a multi-replica
+    # deployment is a conscious decision; see README "Replicas and rate limits".
+    expected_replicas: int = 1
+    allow_process_local_rate_limit: bool = False
+    trusted_proxy_ips: str = ""
+    distribution_service_token: str = ""
+    distribution_service_url: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:

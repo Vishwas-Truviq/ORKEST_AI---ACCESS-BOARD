@@ -15,6 +15,12 @@ from .security import RateLimiter, validate_pepper
 
 def create_app(*, repo: Repository | None = None, settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
+    if cfg.expected_replicas > 1 and not cfg.allow_process_local_rate_limit:
+        raise RuntimeError(
+            "The activation rate limiter is process-local, so EXPECTED_REPLICAS > 1 would multiply the quota. "
+            "Run a single instance, enforce a shared limit at the ingress and set "
+            "ALLOW_PROCESS_LOCAL_RATE_LIMIT=true to acknowledge it."
+        )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):

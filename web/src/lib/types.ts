@@ -42,6 +42,7 @@ export interface AccessCode {
   client_id: string;
   client_name: string;
   code_prefix: string;
+  release_profile: string;
   max_installations: number;
   used_installations: number;
   status: 'active' | 'revoked' | 'expired' | 'exhausted';
@@ -103,4 +104,13 @@ export interface DashboardData {
   active_codes: number;
   active_installations: number;
   recent_audit: AuditEntry[];
+}
+
+export interface ReleaseProfile {
+  edition: string;
+  profile: string;
+  version: string;
+  providers: { auth: string; memory: string; secrets: string };
+  modules: string[];
+  services: string[];
 }

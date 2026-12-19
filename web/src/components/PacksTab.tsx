@@ -181,7 +181,7 @@ export function PacksTab({ token }: PacksTabProps) {
       </div>
 
       {loading ? (
-        <p>Loading technology packs...</p>
+        <p role="status">Loading technology packs...</p>
       ) : packs.length === 0 ? (
         <div className="card">
           <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>No technology packs configured yet.</p>
@@ -206,11 +206,17 @@ export function PacksTab({ token }: PacksTabProps) {
                 <button
                   type="button"
                   className="btn btn-sm"
+                  aria-label={`${addingCapFor === pack.id ? 'Cancel adding capability to' : 'Add capability to'} ${pack.name}`}
                   onClick={() => setAddingCapFor(addingCapFor === pack.id ? null : pack.id)}
                 >
                   {addingCapFor === pack.id ? 'Cancel' : 'Add Capability'}
                 </button>
-                <button type="button" className="btn btn-sm" onClick={() => handleTogglePack(pack)}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label={`${pack.is_active ? 'Disable' : 'Enable'} pack ${pack.name}`}
+                  onClick={() => handleTogglePack(pack)}
+                >
                   {pack.is_active ? 'Disable Pack' : 'Enable Pack'}
                 </button>
               </div>
@@ -299,6 +305,7 @@ export function PacksTab({ token }: PacksTabProps) {
                           <button
                             type="button"
                             className="btn btn-sm"
+                            aria-label={`${cap.is_active ? 'Disable' : 'Enable'} capability ${cap.name} in ${pack.name}`}
                             onClick={() => handleToggleCap(cap.id, cap.name, cap.is_active)}
                           >
                             {cap.is_active ? 'Disable' : 'Enable'}

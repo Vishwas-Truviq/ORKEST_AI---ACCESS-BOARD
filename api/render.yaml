@@ -6,6 +6,7 @@ services:
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /healthz
+    # Single instance only: activation rate limits are process-local (see README, "Replicas and rate limits").
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.9"

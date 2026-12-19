@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { TabId } from '../lib/types';
 
 export const NAV_ITEMS: { id: TabId; label: string }[] = [
@@ -22,7 +22,20 @@ interface AppShellProps {
 
 export function AppShell({ activeTab, onSelectTab, adminEmail, onSignOut, children }: AppShellProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const menuBtnRef = useRef<HTMLButtonElement | null>(null);
   const currentTitle = NAV_ITEMS.find((i) => i.id === activeTab)?.label || 'Dashboard';
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMenuOpen(false);
+        menuBtnRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [menuOpen]);
 
   const select = (id: TabId) => {
     onSelectTab(id);
@@ -35,12 +48,12 @@ export function AppShell({ activeTab, onSelectTab, adminEmail, onSignOut, childr
         Skip to main content
       </a>
       <div className="app-shell">
-        <aside className="sidebar" data-open={menuOpen ? 'true' : 'false'} aria-label="Primary navigation">
+        <aside id="primary-sidebar-nav" className="sidebar" data-open={menuOpen ? 'true' : 'false'} aria-label="Primary navigation">
           <div className="sidebar-brand">
             <h1>Orkest AI</h1>
             <p>Enterprise Access Board</p>
           </div>
-          <nav className="sidebar-nav">
+          <nav className="sidebar-nav" aria-label="Sections">
             {NAV_ITEMS.map((item) => (
               <button
                 key={item.id}
@@ -59,9 +72,11 @@ export function AppShell({ activeTab, onSelectTab, adminEmail, onSignOut, childr
           <header className="topbar">
             <div className="topbar-left">
               <button
+                ref={menuBtnRef}
                 type="button"
                 className="btn mobile-menu-btn"
                 aria-expanded={menuOpen}
+                aria-controls="primary-sidebar-nav"
                 onClick={() => setMenuOpen((v) => !v)}
               >
                 {menuOpen ? 'Close Menu' : 'Menu'}

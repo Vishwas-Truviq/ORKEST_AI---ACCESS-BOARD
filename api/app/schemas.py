@@ -83,6 +83,8 @@ class PackOut(BaseModel):
 class AccessCodeCreate(BaseModel):
     client_id: str
     capability_ids: list[str] = Field(min_length=1)
+    release_profile: str = Field(default="default", min_length=1, max_length=160)
+    request_id: str | None = Field(default=None, pattern=r"^[0-9a-fA-F-]{36}$")
     max_installations: int = Field(default=1, ge=1, le=1000)
     expires_in_days: int = Field(default=30, ge=1, le=1095)
 
@@ -92,6 +94,7 @@ class AccessCodeOut(BaseModel):
     client_id: str
     client_name: str
     code_prefix: str
+    release_profile: str = "default"
     max_installations: int
     used_installations: int
     status: Literal["active", "revoked", "expired", "exhausted"]
@@ -186,3 +189,10 @@ class ActivateResponse(BaseModel):
     capabilities: list[ActivatedCapability]
     expires_at: datetime
     distribution: DistributionShape
+
+class DistributionRequest(ActivateRequest):
+    expected_capabilities: list[str] | None = None
+
+
+class DistributionGrantRequest(BaseModel):
+    activation_id: str = Field(min_length=1, max_length=80)

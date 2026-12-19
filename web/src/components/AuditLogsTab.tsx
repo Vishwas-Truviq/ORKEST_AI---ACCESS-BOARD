@@ -84,11 +84,27 @@ export function AuditLogsTab({ token }: AuditLogsTabProps) {
         </div>
 
         {loading ? (
-          <p>Loading audit logs...</p>
+          <p role="status">Loading audit logs...</p>
         ) : !data || data.entries.length === 0 ? (
-          <p style={{ color: 'var(--ink-secondary)', margin: 0 }}>No audit entries match your filter.</p>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
+            <p style={{ color: 'var(--ink-secondary)', margin: 0 }}>
+              {search || actionFilter ? 'No audit entries match your filter.' : 'No audit entries recorded yet.'}
+            </p>
+            {(search || actionFilter) && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setSearch('');
+                  setActionFilter('');
+                }}
+              >
+                Clear Filters
+              </button>
+            )}
+          </div>
         ) : (
-          <div className="table-wrap">
+          <div className="table-wrap" role="region" aria-label="Audit log entries">
             <table>
               <thead>
                 <tr>
@@ -103,7 +119,7 @@ export function AuditLogsTab({ token }: AuditLogsTabProps) {
                 {data.entries.map((entry) => (
                   <tr key={entry.id}>
                     <td>{entry.seq}</td>
-                    <td>{new Date(entry.created_at).toLocaleString()}</td>
+                    <td title={entry.created_at}>{new Date(entry.created_at).toLocaleString()}</td>
                     <td>
                       {entry.actor_label || entry.actor_id}
                       <div className="field-help">{entry.actor_type}</div>

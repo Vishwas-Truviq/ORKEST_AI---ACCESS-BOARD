@@ -5,9 +5,11 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
+from .repository import DUPLICATE_REQUEST_MESSAGE, DuplicateRequestError
 from .security import (
     compute_audit_hash,
     generate_access_code,
@@ -372,6 +374,7 @@ class PostgresRepository:
                     "client_id": str(r["client_id"]),
                     "client_name": r["client_name"],
                     "code_prefix": r["code_prefix"],
+                    "release_profile": r.get("release_profile", "default"),
                     "max_installations": r["max_installations"],
                     "used_installations": r["used_installations"],
                     "status": _code_status(r, now),
@@ -420,6 +423,12 @@ class PostgresRepository:
         code_hash = hash_access_code(raw_code, self.pepper)
         expires_at = _utcnow() + timedelta(days=data["expires_in_days"])
 
+        try:
+            return self._create_code(data, actor, cap_ids, raw_code, code_hash, expires_at)
+        except UniqueViolation:
+            raise DuplicateRequestError(DUPLICATE_REQUEST_MESSAGE) from None
+
+    def _create_code(self, data: dict[str, Any], actor: dict[str, str], cap_ids: list[str], raw_code: str, code_hash: str, expires_at: datetime) -> dict[str, Any]:
         with self.pool.connection() as conn, conn.cursor() as cur:
             cur.execute("SELECT id, name, status FROM public.business_clients WHERE id = %s", (data["client_id"],))
             client = cur.fetchone()
@@ -429,7 +438,7 @@ class PostgresRepository:
                 raise ValueError("Cannot generate an access code for a suspended business client.")
 
             cur.execute(
-                "SELECT id FROM public.pack_capabilities WHERE id = ANY(%s::uuid[]) AND is_active = true",
+                "SELECT pc.id FROM public.pack_capabilities pc JOIN public.technology_packs tp ON tp.id = pc.pack_id WHERE pc.id = ANY(%s::uuid[]) AND pc.is_active = true AND tp.is_active = true",
                 (cap_ids,),
             )
             found_caps = {str(r["id"]) for r in cur.fetchall()}
@@ -439,11 +448,11 @@ class PostgresRepository:
             cur.execute(
                 """
                 INSERT INTO public.access_codes
-                  (client_id, code_prefix, code_hash, max_installations, expires_at, created_by)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                  (client_id, code_prefix, code_hash, max_installations, expires_at, created_by, release_profile, request_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
-                (data["client_id"], raw_code[:10], code_hash, data["max_installations"], expires_at, actor["label"]),
+                (data["client_id"], raw_code[:10], code_hash, data["max_installations"], expires_at, actor["label"], data.get("release_profile", "default"), data.get("request_id")),
             )
             row = cur.fetchone()
             for cid in cap_ids:
@@ -608,7 +617,7 @@ class PostgresRepository:
             entries = [{**r, "id": str(r["id"])} for r in cur.fetchall()]
             return {"chain": chain, "entries": entries}
 
-    def activate_code(self, req: dict[str, Any]) -> dict[str, Any]:
+    def activate_code(self, req: dict[str, Any], *, distribution: str | None = None) -> dict[str, Any]:
         raw_code = req.get("code", "")
         machine_id = req.get("machine_id", "").strip()
         hostname = req.get("hostname", "").strip()
@@ -649,7 +658,7 @@ class PostgresRepository:
             client = cur.fetchone()
             now = _utcnow()
             status = _code_status(code_row, now)
-            if status != "active" or not client or client["status"] != "active":
+            if (status != "active" and not (distribution and status == "exhausted")) or not client or client["status"] != "active":
                 reason = "client_suspended" if (client and client["status"] != "active") else status
                 self._append_audit(
                     cur,
@@ -665,10 +674,11 @@ class PostgresRepository:
                 raise PermissionError("This access code is not valid.")
 
             cur.execute(
-                "SELECT id FROM public.installations WHERE code_id = %s AND machine_id = %s",
+                "SELECT id, status FROM public.installations WHERE code_id = %s AND machine_id = %s",
                 (code_row["id"], machine_id),
             )
-            if cur.fetchone():
+            dup = cur.fetchone()
+            if dup and not distribution:
                 self._append_audit(
                     cur,
                     actor_type="cli",
@@ -681,6 +691,35 @@ class PostgresRepository:
                 )
                 conn.commit()
                 raise PermissionError("This access code is not valid.")
+
+            cur.execute(
+                """
+                SELECT tp.slug AS pack_slug, tp.name AS pack_name,
+                       pc.slug AS capability_slug, pc.name AS capability_name,
+                       pc.is_active AS capability_active, tp.is_active AS pack_active
+                FROM public.access_code_capabilities acc
+                JOIN public.pack_capabilities pc ON pc.id = acc.capability_id
+                JOIN public.technology_packs tp ON tp.id = pc.pack_id
+                WHERE acc.code_id = %s
+                ORDER BY tp.name ASC, pc.name ASC
+                """,
+                (code_row["id"],),
+            )
+            caps = cur.fetchall()
+            if not caps or any(not cap["capability_active"] or not cap["pack_active"] for cap in caps):
+                raise PermissionError("This access code is not valid.")
+            if distribution:
+                if dup and dup["status"] != "active":
+                    raise PermissionError("This access code is not valid.")
+                if not dup and status != "active":
+                    raise PermissionError("This access code is not valid.")
+                actual = sorted(f'{cap["pack_slug"]}/{cap["capability_slug"]}' for cap in caps)
+                if distribution == "commit" and actual != sorted(req.get("expected_capabilities") or []):
+                    raise PermissionError("This access code is not valid.")
+                if distribution == "preview" or dup:
+                    return {"activation_id": str(dup["id"]) if dup else None,
+                            "client": {"id": str(client["id"]), "name": client["name"]},
+                            "capabilities": caps, "expires_at": code_row["expires_at"], "profile": code_row.get("release_profile", "default")}
 
             cur.execute(
                 "UPDATE public.access_codes SET used_installations = used_installations + 1 WHERE id = %s",
@@ -705,19 +744,6 @@ class PostgresRepository:
                     now,
                 ),
             )
-            cur.execute(
-                """
-                SELECT tp.slug AS pack_slug, tp.name AS pack_name,
-                       pc.slug AS capability_slug, pc.name AS capability_name
-                FROM public.access_code_capabilities acc
-                JOIN public.pack_capabilities pc ON pc.id = acc.capability_id
-                JOIN public.technology_packs tp ON tp.id = pc.pack_id
-                WHERE acc.code_id = %s AND pc.is_active = true AND tp.is_active = true
-                ORDER BY tp.name ASC, pc.name ASC
-                """,
-                (code_row["id"],),
-            )
-            caps = cur.fetchall()
             self._append_audit(
                 cur,
                 actor_type="cli",
@@ -737,6 +763,39 @@ class PostgresRepository:
                 "activation_id": inst_id,
                 "client": {"id": str(client["id"]), "name": client["name"]},
                 "capabilities": caps,
+                "profile": code_row.get("release_profile", "default"),
                 "expires_at": code_row["expires_at"],
                 "distribution": {"registry_host": None, "repositories": [], "manifest_ready": False},
             }
+
+    def distribution_grant(self, activation_id: str) -> dict[str, Any]:
+        try:
+            ident = uuid.UUID(activation_id)
+        except ValueError:
+            raise PermissionError("Inactive installation.") from None
+        with self.pool.connection() as conn, conn.cursor() as cur:
+            cur.execute("""
+                SELECT i.client_id, c.id AS code_id, c.expires_at, c.release_profile
+                FROM public.installations i
+                JOIN public.access_codes c ON c.id = i.code_id
+                JOIN public.business_clients b ON b.id = i.client_id
+                WHERE i.id = %s AND i.status = 'active' AND b.status = 'active'
+                  AND c.revoked_at IS NULL AND c.expires_at > now()
+            """, (ident,))
+            grant = cur.fetchone()
+            if not grant:
+                raise PermissionError("Inactive installation.")
+            cur.execute("""
+                SELECT tp.slug AS pack_slug, pc.slug AS capability_slug,
+                       tp.is_active AS pack_active, pc.is_active AS capability_active
+                FROM public.access_code_capabilities acc
+                JOIN public.pack_capabilities pc ON pc.id = acc.capability_id
+                JOIN public.technology_packs tp ON tp.id = pc.pack_id
+                WHERE acc.code_id = %s
+            """, (grant["code_id"],))
+            caps = cur.fetchall()
+            if not caps or any(not c["pack_active"] or not c["capability_active"] for c in caps):
+                raise PermissionError("Inactive capability.")
+            return {"client_id": str(grant["client_id"]),
+                    "capabilities": sorted(f'{c["pack_slug"]}/{c["capability_slug"]}' for c in caps),
+                    "expires_at": grant["expires_at"], "profile": grant["release_profile"]}
