@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from ..deps import get_repo, require_admin
 from ..config import Settings, get_settings
-from ..distribution import selected_capabilities, release_profiles
+from ..distribution import selected_capabilities, release_profiles, start_release_build, get_release_build
 from ..repository import DuplicateRequestError, Repository
 from ..schemas import (
     AccessCodeCreated,
@@ -12,6 +12,7 @@ from ..schemas import (
     AccessCodeOut,
     AdminUser,
     AuditListOut,
+    BuildReleaseRequest,
     CapabilityCreate,
     CapabilityOut,
     CapabilityUpdate,
@@ -159,6 +160,39 @@ def list_distribution_profiles(
         return {"configured": True, "profiles": release_profiles(settings, selected_capabilities(repo, body.capability_ids))}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+@router.post("/distribution/builds")
+def trigger_distribution_build(
+    body: BuildReleaseRequest,
+    user: AdminUser = Depends(require_admin),
+    repo: Repository = Depends(get_repo),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    if not settings.distribution_service_token:
+        raise HTTPException(503, "Distribution service is not configured.")
+    try:
+        return start_release_build(settings, selected_capabilities(repo, body.capability_ids))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+@router.get("/distribution/builds/{edition}")
+def read_distribution_build(
+    edition: str,
+    user: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    if not settings.distribution_service_token:
+        raise HTTPException(503, "Distribution service is not configured.")
+    if not edition or len(edition) > 64 or not all(ch.isalnum() or ch == "-" for ch in edition):
+        raise HTTPException(400, "Invalid edition identifier.")
+    try:
+        return get_release_build(settings, edition)
     except RuntimeError as exc:
         raise HTTPException(503, str(exc)) from exc
 

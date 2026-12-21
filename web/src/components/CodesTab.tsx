@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
-import type { AccessCode, AccessCodeCreated, BusinessClient, Installation, TechnologyPack, ReleaseProfile } from '../lib/types';
+import type { AccessCode, AccessCodeCreated, BusinessClient, Installation, TechnologyPack, ReleaseBuildStatus, ReleaseProfile } from '../lib/types';
 import { expiryFromDays, formatUtcDate, orderFingerprint, parseDays, parseInstallations, supportReference } from '../lib/issuance';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Toast, type ToastMessage } from './Toast';
@@ -36,9 +36,14 @@ export function CodesTab({ token }: CodesTabProps) {
   const [catalogConfigured, setCatalogConfigured] = useState(false);
   const [releaseProfiles, setReleaseProfiles] = useState<ReleaseProfile[]>([]);
   const [releaseProfile, setReleaseProfile] = useState('default');
+  const [missingRelease, setMissingRelease] = useState(false);
+  const [buildingRelease, setBuildingRelease] = useState(false);
+  const [buildStatus, setBuildStatus] = useState<ReleaseBuildStatus | null>(null);
   const [requestId, setRequestId] = useState('');
   const [createdCode, setCreatedCode] = useState<AccessCodeCreated | null>(null);
   const [copied, setCopied] = useState(false);
+  const [emailCopied, setEmailCopied] = useState(false);
+  const buildPollRef = useRef<number | null>(null);
   // Snapshot of the order the one-time code belongs to, so it stays correct while a new wizard is edited.
   const [createdContext, setCreatedContext] = useState<{
     clientName: string; capabilities: string[]; profile: string; seats: number; expires: string; requestId: string;
@@ -70,19 +75,31 @@ export function CodesTab({ token }: CodesTabProps) {
     setCheckingRelease(false);
   }, []);
 
+  const stopBuildPoll = useCallback(() => {
+    if (buildPollRef.current !== null) {
+      window.clearInterval(buildPollRef.current);
+      buildPollRef.current = null;
+    }
+  }, []);
+
   const resetReleaseSelection = useCallback(() => {
     cancelPendingPreview();
+    stopBuildPoll();
     setCatalogConfigured(false);
     setReleaseProfiles([]);
     setReleaseProfile('default');
-  }, [cancelPendingPreview]);
+    setMissingRelease(false);
+    setBuildingRelease(false);
+    setBuildStatus(null);
+  }, [cancelPendingPreview, stopBuildPoll]);
 
   useEffect(() => {
     return () => {
       wizardGenRef.current += 1;
       previewAbortRef.current?.abort();
+      stopBuildPoll();
     };
-  }, []);
+  }, [stopBuildPoll]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -222,9 +239,11 @@ export function CodesTab({ token }: CodesTabProps) {
       setReleaseProfiles(catalog.profiles);
       setReleaseProfile(catalog.profiles[0]?.profile ?? 'default');
       if (catalog.configured && !catalog.profiles.length) {
-        setError('No verified release exactly matches the purchased capabilities.');
+        setMissingRelease(true);
+        setError('');
         return;
       }
+      setMissingRelease(false);
       setStep(3);
     } catch (err) {
       if (controller.signal.aborted || wizardGenRef.current !== gen || previewSeqRef.current !== seq) {
@@ -333,6 +352,90 @@ export function CodesTab({ token }: CodesTabProps) {
     }
   };
 
+  const handleBuildRelease = async () => {
+    if (selectedCapIds.length === 0 || buildingRelease) return;
+    stopBuildPoll();
+    const gen = wizardGenRef.current;
+    const capsSnapshot = [...selectedCapIds].sort();
+    setBuildingRelease(true);
+    setError('');
+    try {
+      const initial = await api.startBuild(token, capsSnapshot);
+      if (wizardGenRef.current !== gen) return;
+      setBuildStatus(initial);
+      if (initial.state === 'ready') {
+        setBuildingRelease(false);
+        setMissingRelease(false);
+        await checkRelease();
+        return;
+      }
+      if (initial.state === 'failed') {
+        setBuildingRelease(false);
+        setError(initial.error || 'Release build failed.');
+        return;
+      }
+      buildPollRef.current = window.setInterval(async () => {
+        try {
+          const next = await api.getBuildStatus(token, initial.edition);
+          if (wizardGenRef.current !== gen) {
+            stopBuildPoll();
+            return;
+          }
+          setBuildStatus(next);
+          if (next.state === 'ready') {
+            stopBuildPoll();
+            setBuildingRelease(false);
+            setMissingRelease(false);
+            notify('success', `Release ${next.edition} is ready. Continuing to configuration.`);
+            await checkRelease();
+          } else if (next.state === 'failed') {
+            stopBuildPoll();
+            setBuildingRelease(false);
+            setError(next.error || 'Release build failed.');
+          }
+        } catch (pollErr) {
+          stopBuildPoll();
+          setBuildingRelease(false);
+          setError(pollErr instanceof Error ? pollErr.message : 'Unable to check release build status.');
+        }
+      }, 5000);
+    } catch (err) {
+      if (wizardGenRef.current !== gen) return;
+      setBuildingRelease(false);
+      setError(err instanceof Error ? err.message : 'Unable to start release build.');
+    }
+  };
+
+  const copyClientEmail = async (code: string) => {
+    const client = createdContext?.clientName || 'Team';
+    const packsText = createdContext?.capabilities.join(', ') || 'your selected Orkest-AI packs';
+    const text = [
+      `Hi ${client},`,
+      '',
+      `Your Orkest-AI workspace is ready (${packsText}).`,
+      '',
+      'Setup (takes ~2 minutes, requires Docker Desktop):',
+      '1. Install the Orkest CLI:',
+      '   npm install -g @truviq/orkest',
+      '2. Run the installer and enter your access code when prompted:',
+      '   orkest install',
+      '',
+      `Access Code (one-time, keep private):`,
+      code,
+      '',
+      'When prompted, paste your AI model API key and save the one-time OpenBao unseal keys shown on screen.',
+      'Your browser will open Orkest-AI Studio automatically at http://127.0.0.1:4100.',
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      setEmailCopied(true);
+      setError('');
+    } catch {
+      setEmailCopied(false);
+      setError('Could not copy setup email automatically.');
+    }
+  };
+
   const copyCode = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -390,6 +493,9 @@ export function CodesTab({ token }: CodesTabProps) {
             <button type="button" className="btn btn-primary" onClick={() => copyCode(createdCode.code)}>
               {copied ? 'Copied to Clipboard' : 'Copy Access Code'}
             </button>
+            <button type="button" className="btn" onClick={() => copyClientEmail(createdCode.code)}>
+              {emailCopied ? 'Copied Setup Email' : 'Copy Client Setup Email'}
+            </button>
             <button
               type="button"
               className="btn"
@@ -397,6 +503,7 @@ export function CodesTab({ token }: CodesTabProps) {
                 setCreatedCode(null);
                 setCreatedContext(null);
                 setCopied(false);
+                setEmailCopied(false);
                 window.setTimeout(() => openBtnRef.current?.focus(), 0);
               }}
             >
@@ -510,6 +617,36 @@ export function CodesTab({ token }: CodesTabProps) {
                       ))}
                   </fieldset>
                 ))}
+              {missingRelease && (
+                <div
+                  role="status"
+                  style={{
+                    border: '1px solid var(--border)',
+                    borderRadius: 6,
+                    padding: 16,
+                    marginBottom: 16,
+                  }}
+                >
+                  <p style={{ margin: '0 0 8px', fontWeight: 600 }}>
+                    Release not built yet for this capability combination.
+                  </p>
+                  {buildingRelease || (buildStatus && (buildStatus.state === 'queued' || buildStatus.state === 'running')) ? (
+                    <p className="field-help" style={{ margin: 0 }}>
+                      Building release <code>{buildStatus?.edition || '…'}</code> — stage:{' '}
+                      <strong>{buildStatus?.phase || buildStatus?.state || 'queued'}</strong>. Checking every 5 seconds…
+                    </p>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => void handleBuildRelease()}
+                    >
+                      Build Release Now (~3–5 min)
+                    </button>
+                  )}
+                </div>
+              )}
+
               <div className="toolbar" style={{ marginBottom: 0 }}>
                 <button
                   type="button"

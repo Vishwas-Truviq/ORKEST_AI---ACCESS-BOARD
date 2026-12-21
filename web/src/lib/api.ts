@@ -1,6 +1,7 @@
 import type {
   AccessCode,
   AccessCodeCreated,
+  ReleaseBuildStatus,
   ReleaseProfile,
   AuditListResponse,
   BusinessClient,
@@ -66,6 +67,11 @@ export const api = {
   releaseProfiles: (token: string, payload: { client_id: string; capability_ids: string[] }, signal?: AbortSignal) =>
     request<{ configured: boolean; profiles: ReleaseProfile[] }>(token, '/api/v1/admin/distribution/profiles',
       { method: 'POST', body: JSON.stringify(payload), signal }),
+  startBuild: (token: string, capabilityIds: string[]) =>
+    request<ReleaseBuildStatus>(token, '/api/v1/admin/distribution/builds',
+      { method: 'POST', body: JSON.stringify({ capability_ids: capabilityIds }) }),
+  getBuildStatus: (token: string, edition: string) =>
+    request<ReleaseBuildStatus>(token, `/api/v1/admin/distribution/builds/${encodeURIComponent(edition)}`),
   createCode: (
     token: string,
     payload: { client_id: string; capability_ids: string[]; max_installations: number; expires_in_days: number; release_profile: string; request_id: string },

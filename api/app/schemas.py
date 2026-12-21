@@ -196,3 +196,7 @@ class DistributionRequest(ActivateRequest):
 
 class DistributionGrantRequest(BaseModel):
     activation_id: str = Field(min_length=1, max_length=80)
+
+
+class BuildReleaseRequest(BaseModel):
+    capability_ids: list[str] = Field(min_length=1)

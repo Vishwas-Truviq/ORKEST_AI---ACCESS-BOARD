@@ -114,3 +114,13 @@ export interface ReleaseProfile {
   modules: string[];
   services: string[];
 }
+
+export interface ReleaseBuildStatus {
+  edition: string;
+  state: 'queued' | 'running' | 'ready' | 'failed';
+  phase?: string;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  logTail?: string[];
+  error?: string | null;
+}
