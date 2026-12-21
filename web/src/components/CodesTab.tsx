@@ -416,7 +416,7 @@ export function CodesTab({ token }: CodesTabProps) {
       '',
       'Setup (takes ~2 minutes, requires Docker Desktop):',
       '1. Install the Orkest CLI:',
-      '   npm install -g @truviq/orkest',
+      '   npm install -g https://8443-agrjopigjr2uwkyto6s7l5hd6u.instabox.tech/download/orkest-cli.tgz',
       '2. Run the installer and enter your access code when prompted:',
       '   orkest install',
       '',
@@ -634,6 +634,12 @@ export function CodesTab({ token }: CodesTabProps) {
                     <p className="field-help" style={{ margin: 0 }}>
                       Building release <code>{buildStatus?.edition || '…'}</code> — stage:{' '}
                       <strong>{buildStatus?.phase || buildStatus?.state || 'queued'}</strong>. Checking every 5 seconds…
+                      {buildStatus?.logTail && buildStatus.logTail.length > 0 && (
+                        <>
+                          <br />
+                          <code>{buildStatus.logTail[buildStatus.logTail.length - 1]}</code>
+                        </>
+                      )}
                     </p>
                   ) : (
                     <button
