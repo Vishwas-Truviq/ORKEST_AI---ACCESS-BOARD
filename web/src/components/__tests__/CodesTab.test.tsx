@@ -507,7 +507,7 @@ describe('a client\'s own images', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Copy Client Setup Email' }));
     await screen.findByRole('button', { name: /Copied Setup Email/ });
     const text = writeText.mock.calls[0][0] as string;
-    for (const part of ['npm install -g https://images.example.test/download/orkest-cli.tgz', 'orkest install', 'orkest connect claude', 'orkest open', SYNTHETIC_CODE, '1 year']) {
+    for (const part of ['npm install -g https://images.example.test/download/orkest-cli.tgz', 'orkest install', 'press Sign in', 'orkest open', SYNTHETIC_CODE, '1 year']) {
       expect(text).toContain(part);
     }
   });
