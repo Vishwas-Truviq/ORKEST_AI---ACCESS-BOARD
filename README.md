@@ -27,7 +27,7 @@ Enterprise licensing, access code generation, and installation monitoring for Or
 ### Backend (FastAPI)
 
 ```bash
-cd Others/apps/access-board/api
+cd api
 python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -44,7 +44,7 @@ pytest tests -v
 ### Frontend (Next.js)
 
 ```bash
-cd Others/apps/access-board/web
+cd web
 npm install
 cp .env.example .env.local  # fill in NEXT_PUBLIC_API_URL, NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY
 npm run dev
@@ -56,8 +56,8 @@ Open `http://localhost:3000`.
 
 ## 3. Deployment
 
-- **Backend (Render)**: Point a Render Web Service at `Others/apps/access-board/api` (uses `render.yaml`), set `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_JWT_SECRET`, `ADMIN_EMAILS`, `ACCESS_CODE_PEPPER`, and `CORS_ORIGINS=https://your-vercel-domain.vercel.app`.
-- **Frontend (Vercel)**: Import the repo in Vercel with Root Directory `Others/apps/access-board/web`, and set `NEXT_PUBLIC_API_URL` (your Render URL), `NEXT_PUBLIC_SUPABASE_URL`, and `NEXT_PUBLIC_SUPABASE_ANON_KEY`.
+- **Backend (Render)**: Point a Render Web Service at this repository with Root Directory `api` (uses `render.yaml`), set `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_JWT_SECRET`, `ADMIN_EMAILS`, `ACCESS_CODE_PEPPER`, and `CORS_ORIGINS=https://your-vercel-domain.vercel.app`.
+- **Frontend (Vercel)**: Import the repo in Vercel with Root Directory `web`, and set `NEXT_PUBLIC_API_URL` (your Render URL), `NEXT_PUBLIC_SUPABASE_URL`, and `NEXT_PUBLIC_SUPABASE_ANON_KEY`.
 
 ---
 
