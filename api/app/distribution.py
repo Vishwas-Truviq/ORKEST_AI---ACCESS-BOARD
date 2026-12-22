@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import json
+import logging
+import threading
+import time
+from http.client import HTTPException
 from urllib.parse import urlsplit
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 from .config import Settings
 from .repository import Repository
+
+logger = logging.getLogger(__name__)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -33,6 +39,37 @@ def _distribution_base(settings: Settings) -> str:
     if not (url.scheme == "https" or local) or not url.hostname or url.username or url.password or len(settings.distribution_service_token) < 32:
         raise RuntimeError("Distribution service is not configured.")
     return f"{url.scheme}://{url.netloc}"
+
+
+class KeepAwake:
+    """
+    One harmless `GET /healthz` to the license server (InstaBox), so that the machine does not go to sleep. The uptime monitor calls the board's /health
+    every 5 minutes and that starts this. /health is public, so it does at most one ping at a time and one a minute, however often it is called.
+    """
+
+    def __init__(self, min_gap_seconds: float = 60, timeout: float = 45):
+        self._gap, self._timeout = min_gap_seconds, timeout
+        self._busy = threading.Lock()
+        self._last = float("-inf")
+
+    def ping(self, settings: Settings) -> bool:
+        """True when the server answered. It never raises: a sleeping InstaBox must not make the board look broken."""
+        if not self._busy.acquire(blocking=False):
+            return False
+        try:
+            if time.monotonic() - self._last < self._gap:
+                return False
+            self._last = time.monotonic()
+            # No service token is sent: /healthz is public. The timeout is long because the request that wakes the machine waits for it.
+            with build_opener(NoRedirect()).open(f"{_distribution_base(settings)}/healthz", timeout=self._timeout) as response:
+                return response.status == 200
+        except RuntimeError:
+            return False  # no license server is configured
+        except (OSError, ValueError, HTTPException) as exc:
+            logger.warning("keep-awake: the license server did not answer (%s)", type(exc).__name__)
+            return False
+        finally:
+            self._busy.release()
 
 
 def _call(settings: Settings, method: str, path: str, body: dict | None = None) -> dict:

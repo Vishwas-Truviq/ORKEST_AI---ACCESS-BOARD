@@ -4,8 +4,10 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.background import BackgroundTask
 
 from .config import Settings, get_settings
+from .distribution import KeepAwake
 from .pg_repository import PostgresRepository
 from .repository import Repository
 from .routes.activate import router as activate_router
@@ -65,8 +67,12 @@ def create_app(*, repo: Repository | None = None, settings: Settings | None = No
     def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
+    keep_awake = KeepAwake()
+
     @app.api_route("/health", methods=["GET", "HEAD"])
     def health() -> JSONResponse:
+        """For the uptime monitor: keeps the database awake and, after the answer is sent, the license server (InstaBox) too."""
+        wake = BackgroundTask(keep_awake.ping, cfg)
         try:
             ok = bool(app.state.repo.ping())
         except Exception:
@@ -75,10 +81,12 @@ def create_app(*, repo: Repository | None = None, settings: Settings | None = No
             return JSONResponse(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 content={"status": "degraded", "database": "error"},
+                background=wake,
             )
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content={"status": "ok", "database": "ok"},
+            background=wake,
         )
 
     app.include_router(admin_router)
