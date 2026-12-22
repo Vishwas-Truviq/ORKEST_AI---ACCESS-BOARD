@@ -9,7 +9,7 @@ from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-from .repository import DUPLICATE_REQUEST_MESSAGE, DuplicateRequestError
+from .repository import DUPLICATE_REQUEST_MESSAGE, DuplicateRequestError, license_end, license_state, new_license_end
 from .security import (
     compute_audit_hash,
     generate_access_code,
@@ -193,6 +193,10 @@ class PostgresRepository:
                 cur.execute("SELECT * FROM public.business_clients WHERE id = %s", (client_id,))
                 row = cur.fetchone()
                 return {**row, "id": str(row["id"])} if row else None
+        if data.get("status") == "suspended":
+            fields.append("suspended_at = COALESCE(suspended_at, now())")
+        elif data.get("status") is not None:
+            fields.append("suspended_at = NULL")
         fields.append("updated_at = now()")
         params.append(client_id)
         with self.pool.connection() as conn, conn.cursor() as cur:
@@ -375,6 +379,8 @@ class PostgresRepository:
                     "client_name": r["client_name"],
                     "code_prefix": r["code_prefix"],
                     "release_profile": r.get("release_profile", "default"),
+                    "license_days": r.get("license_days"),
+                    "deployment_model": r.get("deployment_model", "local-docker"),
                     "max_installations": r["max_installations"],
                     "used_installations": r["used_installations"],
                     "status": _code_status(r, now),
@@ -448,11 +454,12 @@ class PostgresRepository:
             cur.execute(
                 """
                 INSERT INTO public.access_codes
-                  (client_id, code_prefix, code_hash, max_installations, expires_at, created_by, release_profile, request_id)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                  (client_id, code_prefix, code_hash, max_installations, expires_at, created_by, release_profile, request_id, license_days, deployment_model)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
-                (data["client_id"], raw_code[:10], code_hash, data["max_installations"], expires_at, actor["label"], data.get("release_profile", "default"), data.get("request_id")),
+                (data["client_id"], raw_code[:10], code_hash, data["max_installations"], expires_at, actor["label"], data.get("release_profile", "default"), data.get("request_id"),
+                 data.get("license_days"), data.get("deployment_model", "local-docker")),
             )
             row = cur.fetchone()
             for cid in cap_ids:
@@ -472,6 +479,8 @@ class PostgresRepository:
                     "client_id": str(row["client_id"]),
                     "code_prefix": row["code_prefix"],
                     "max_installations": row["max_installations"],
+                    "license_days": row["license_days"],
+                    "deployment_model": row["deployment_model"],
                     "capability_count": len(cap_ids),
                 },
             )
@@ -658,7 +667,14 @@ class PostgresRepository:
             client = cur.fetchone()
             now = _utcnow()
             status = _code_status(code_row, now)
-            if (status != "active" and not (distribution and status == "exhausted")) or not client or client["status"] != "active":
+            cur.execute(
+                "SELECT id, status, license_expires_at FROM public.installations WHERE code_id = %s AND machine_id = %s",
+                (code_row["id"], machine_id),
+            )
+            dup = cur.fetchone()
+            # A computer that is already activated can use the code again until its LICENSE ends, also when the code itself has expired or is used up.
+            renewing = bool(distribution and dup and dup["status"] == "active" and status != "revoked" and license_end(dup, code_row) > now)
+            if (status != "active" and not renewing) or not client or client["status"] != "active":
                 reason = "client_suspended" if (client and client["status"] != "active") else status
                 self._append_audit(
                     cur,
@@ -673,11 +689,6 @@ class PostgresRepository:
                 conn.commit()
                 raise PermissionError("This access code is not valid.")
 
-            cur.execute(
-                "SELECT id, status FROM public.installations WHERE code_id = %s AND machine_id = %s",
-                (code_row["id"], machine_id),
-            )
-            dup = cur.fetchone()
             if dup and not distribution:
                 self._append_audit(
                     cur,
@@ -709,9 +720,7 @@ class PostgresRepository:
             if not caps or any(not cap["capability_active"] or not cap["pack_active"] for cap in caps):
                 raise PermissionError("This access code is not valid.")
             if distribution:
-                if dup and dup["status"] != "active":
-                    raise PermissionError("This access code is not valid.")
-                if not dup and status != "active":
+                if dup and not renewing:
                     raise PermissionError("This access code is not valid.")
                 actual = sorted(f'{cap["pack_slug"]}/{cap["capability_slug"]}' for cap in caps)
                 if distribution == "commit" and actual != sorted(req.get("expected_capabilities") or []):
@@ -719,18 +728,21 @@ class PostgresRepository:
                 if distribution == "preview" or dup:
                     return {"activation_id": str(dup["id"]) if dup else None,
                             "client": {"id": str(client["id"]), "name": client["name"]},
-                            "capabilities": caps, "expires_at": code_row["expires_at"], "profile": code_row.get("release_profile", "default")}
+                            "capabilities": caps, "expires_at": license_end(dup, code_row) if dup else new_license_end(code_row, now),
+                            "license_days": code_row["license_days"], "deployment_model": code_row["deployment_model"],
+                            "profile": code_row.get("release_profile", "default")}
 
             cur.execute(
                 "UPDATE public.access_codes SET used_installations = used_installations + 1 WHERE id = %s",
                 (code_row["id"],),
             )
             inst_id = str(uuid.uuid4())
+            license_expires_at = new_license_end(code_row, now)
             cur.execute(
                 """
                 INSERT INTO public.installations
-                  (id, code_id, client_id, machine_id, hostname, os_info, cli_version, status, activated_at, last_seen_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, 'active', %s, %s)
+                  (id, code_id, client_id, machine_id, hostname, os_info, cli_version, status, activated_at, last_seen_at, license_expires_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'active', %s, %s, %s)
                 """,
                 (
                     inst_id,
@@ -742,6 +754,7 @@ class PostgresRepository:
                     req.get("cli_version", "").strip(),
                     now,
                     now,
+                    license_expires_at,
                 ),
             )
             self._append_audit(
@@ -764,7 +777,9 @@ class PostgresRepository:
                 "client": {"id": str(client["id"]), "name": client["name"]},
                 "capabilities": caps,
                 "profile": code_row.get("release_profile", "default"),
-                "expires_at": code_row["expires_at"],
+                "license_days": code_row["license_days"],
+                "deployment_model": code_row["deployment_model"],
+                "expires_at": license_expires_at,
                 "distribution": {"registry_host": None, "repositories": [], "manifest_ready": False},
             }
 
@@ -775,12 +790,12 @@ class PostgresRepository:
             raise PermissionError("Inactive installation.") from None
         with self.pool.connection() as conn, conn.cursor() as cur:
             cur.execute("""
-                SELECT i.client_id, c.id AS code_id, c.expires_at, c.release_profile
+                SELECT i.client_id, c.id AS code_id, COALESCE(i.license_expires_at, c.expires_at) AS expires_at, c.release_profile
                 FROM public.installations i
                 JOIN public.access_codes c ON c.id = i.code_id
                 JOIN public.business_clients b ON b.id = i.client_id
                 WHERE i.id = %s AND i.status = 'active' AND b.status = 'active'
-                  AND c.revoked_at IS NULL AND c.expires_at > now()
+                  AND c.revoked_at IS NULL AND COALESCE(i.license_expires_at, c.expires_at) > now()
             """, (ident,))
             grant = cur.fetchone()
             if not grant:
@@ -799,3 +814,31 @@ class PostgresRepository:
             return {"client_id": str(grant["client_id"]),
                     "capabilities": sorted(f'{c["pack_slug"]}/{c["capability_slug"]}' for c in caps),
                     "expires_at": grant["expires_at"], "profile": grant["release_profile"]}
+
+    def distribution_license(self, activation_id: str) -> dict[str, Any]:
+        try:
+            ident = uuid.UUID(activation_id)
+        except ValueError:
+            raise PermissionError("Unknown installation.") from None
+        with self.pool.connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT * FROM public.installations WHERE id = %s", (ident,))
+            inst = cur.fetchone()
+            if not inst:
+                raise PermissionError("Unknown installation.")
+            cur.execute("SELECT * FROM public.access_codes WHERE id = %s", (inst["code_id"],))
+            code = cur.fetchone()
+            cur.execute("SELECT * FROM public.business_clients WHERE id = %s", (inst["client_id"],))
+            return license_state(inst, code, cur.fetchone())
+
+    def open_codes(self) -> list[dict[str, Any]]:
+        with self.pool.connection() as conn, conn.cursor() as cur:
+            cur.execute("""
+                SELECT c.client_id, c.release_profile, array_agg(tp.slug || '/' || pc.slug ORDER BY tp.slug, pc.slug) AS capabilities
+                FROM public.access_codes c
+                JOIN public.access_code_capabilities acc ON acc.code_id = c.id
+                JOIN public.pack_capabilities pc ON pc.id = acc.capability_id
+                JOIN public.technology_packs tp ON tp.id = pc.pack_id
+                WHERE c.revoked_at IS NULL AND c.expires_at > now() AND c.used_installations < c.max_installations
+                GROUP BY c.id
+            """)
+            return [{"client_id": str(r["client_id"]), "capabilities": r["capabilities"], "profile": r["release_profile"]} for r in cur.fetchall()]

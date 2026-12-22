@@ -1,6 +1,8 @@
 import type {
   AccessCode,
   AccessCodeCreated,
+  DistributionOptions,
+  ReleaseBuildOrder,
   ReleaseBuildStatus,
   ReleaseProfile,
   AuditListResponse,
@@ -24,7 +26,8 @@ async function request<T>(token: string, path: string, init?: RequestInit): Prom
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(body.detail || `Request failed with status ${res.status}`);
+    const detail = typeof body.detail === 'string' ? body.detail : `Request failed with status ${res.status}`;
+    throw Object.assign(new Error(detail), { status: res.status });
   }
   return body as T;
 }
@@ -64,17 +67,18 @@ export const api = {
     if (status) qs.set('status', status);
     return request<AccessCode[]>(token, `/api/v1/admin/codes?${qs.toString()}`);
   },
+  distributionOptions: (token: string) => request<DistributionOptions>(token, '/api/v1/admin/distribution/options'),
   releaseProfiles: (token: string, payload: { client_id: string; capability_ids: string[] }, signal?: AbortSignal) =>
     request<{ configured: boolean; profiles: ReleaseProfile[] }>(token, '/api/v1/admin/distribution/profiles',
       { method: 'POST', body: JSON.stringify(payload), signal }),
-  startBuild: (token: string, capabilityIds: string[]) =>
+  startBuild: (token: string, order: ReleaseBuildOrder) =>
     request<ReleaseBuildStatus>(token, '/api/v1/admin/distribution/builds',
-      { method: 'POST', body: JSON.stringify({ capability_ids: capabilityIds }) }),
-  getBuildStatus: (token: string, edition: string) =>
-    request<ReleaseBuildStatus>(token, `/api/v1/admin/distribution/builds/${encodeURIComponent(edition)}`),
+      { method: 'POST', body: JSON.stringify(order) }),
+  getBuildStatus: (token: string, id: string) =>
+    request<ReleaseBuildStatus>(token, `/api/v1/admin/distribution/builds/${encodeURIComponent(id)}`),
   createCode: (
     token: string,
-    payload: { client_id: string; capability_ids: string[]; max_installations: number; expires_in_days: number; release_profile: string; request_id: string },
+    payload: { client_id: string; capability_ids: string[]; max_installations: number; expires_in_days: number; license_days: number; deployment_model: string; release_profile: string; request_id: string },
   ) => request<AccessCodeCreated>(token, '/api/v1/admin/codes', { method: 'POST', body: JSON.stringify(payload) }),
   revokeCode: (token: string, id: string, reason: string) =>
     request<AccessCode>(token, `/api/v1/admin/codes/${id}/revoke`, { method: 'POST', body: JSON.stringify({ reason }) }),

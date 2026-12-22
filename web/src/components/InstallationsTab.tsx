@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import type { Installation } from '../lib/types';
+import { formatUtcDate } from '../lib/issuance';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Toast, type ToastMessage } from './Toast';
 
@@ -116,6 +117,7 @@ export function InstallationsTab({ token }: InstallationsTabProps) {
                   <th>Code Prefix</th>
                   <th>Status</th>
                   <th>Activated</th>
+                  <th>License ends (UTC)</th>
                   <th>Action</th>
                 </tr>
               </thead>
@@ -140,6 +142,7 @@ export function InstallationsTab({ token }: InstallationsTabProps) {
                       <span className={`status-pill status-${inst.status}`}>{inst.status}</span>
                     </td>
                     <td title={inst.activated_at}>{new Date(inst.activated_at).toLocaleString()}</td>
+                    <td>{inst.license_expires_at ? formatUtcDate(inst.license_expires_at) : 'With the code'}</td>
                     <td>
                       {inst.status === 'active' ? (
                         <button
@@ -165,7 +168,7 @@ export function InstallationsTab({ token }: InstallationsTabProps) {
       <ConfirmDialog
         open={revokeTarget !== null}
         title="Revoke Installation"
-        message={`Revoking the installation on "${revokeTarget?.hostname || revokeTarget?.machine_id}" for "${revokeTarget?.client_name}" invalidates future registry grant checks for this machine. Already running instances are not forcibly stopped.`}
+        message={`Revoking the installation on "${revokeTarget?.hostname || revokeTarget?.machine_id}" for "${revokeTarget?.client_name}" blocks new image downloads for this computer now. Orkest there is not stopped at once: it stops when its license can no longer be renewed, 7 days from now at the latest. An installation that does not renew online keeps working until its license end date.`}
         confirmLabel="Revoke Installation"
         requireReason
         onConfirm={(reason) => (revokeTarget ? handleRevoke(revokeTarget, reason) : undefined)}

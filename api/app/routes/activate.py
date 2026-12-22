@@ -82,6 +82,21 @@ def distribution_commit(body: DistributionRequest, repo: Repository = Depends(ge
         raise HTTPException(403, "This access code is not valid.") from None
 
 
+@router.post("/internal/distribution/license", dependencies=[Depends(require_distribution_service)])
+def distribution_license(body: DistributionGrantRequest, repo: Repository = Depends(get_repo)) -> dict:
+    """Until when this installation's license may be renewed; a revoked one gets seven more days."""
+    try:
+        return repo.distribution_license(body.activation_id)
+    except PermissionError:
+        raise HTTPException(403, "This installation is not known.") from None
+
+
+@router.post("/internal/distribution/open-codes", dependencies=[Depends(require_distribution_service)])
+def distribution_open_codes(repo: Repository = Depends(get_repo)) -> dict:
+    """Codes that can still activate a computer: their images must stay on the vendor's server."""
+    return {"codes": repo.open_codes()}
+
+
 @router.post("/internal/distribution/grant", dependencies=[Depends(require_distribution_service)])
 def distribution_grant(body: DistributionGrantRequest, repo: Repository = Depends(get_repo)) -> dict:
     try:

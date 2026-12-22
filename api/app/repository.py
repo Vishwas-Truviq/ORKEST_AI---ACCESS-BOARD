@@ -38,6 +38,29 @@ def _code_status(row: dict[str, Any], now: datetime) -> str:
     return "active"
 
 
+REVOKE_GRACE_DAYS = 7
+
+
+def new_license_end(code: dict[str, Any], now: datetime) -> datetime:
+    """The end of a license that starts now. A code from before license lengths existed ends its licenses with itself."""
+    days = code.get("license_days")
+    return now + timedelta(days=days) if days else code["expires_at"]
+
+
+def license_end(installation: dict[str, Any], code: dict[str, Any]) -> datetime:
+    return installation.get("license_expires_at") or code["expires_at"]
+
+
+def license_state(installation: dict[str, Any], code: dict[str, Any], client: dict[str, Any]) -> dict[str, Any]:
+    """Until when an installation may renew its license: its end date, or seven days after the first of: installation revoked, code revoked, client suspended."""
+    stops = [installation["revoked_at"], code["revoked_at"], client.get("suspended_at")]
+    first = min((s for s in stops if s is not None), default=None)
+    end = license_end(installation, code)
+    if first is not None:
+        end = min(end, first + timedelta(days=REVOKE_GRACE_DAYS))
+    return {"client_id": str(client["id"]), "expires_at": end, "revoked": first is not None}
+
+
 class Repository(Protocol):
     def ping(self) -> bool:
         return True
@@ -60,6 +83,8 @@ class Repository(Protocol):
     def list_audit(self, search: str = "", action: str = "", limit: int = 100, offset: int = 0) -> dict[str, Any]: ...
     def activate_code(self, req: dict[str, Any], *, distribution: str | None = None) -> dict[str, Any]: ...
     def distribution_grant(self, activation_id: str) -> dict[str, Any]: ...
+    def distribution_license(self, activation_id: str) -> dict[str, Any]: ...
+    def open_codes(self) -> list[dict[str, Any]]: ...
 
 
 class InMemoryRepository:
@@ -195,6 +220,10 @@ class InMemoryRepository:
             if data.get(k) is not None:
                 row[k] = data[k].strip() if isinstance(data[k], str) else data[k]
         row["updated_at"] = self.clock()
+        if row["status"] != "suspended":
+            row["suspended_at"] = None
+        elif not row.get("suspended_at"):
+            row["suspended_at"] = row["updated_at"]
         self._append_audit(
             actor_type="admin",
             actor_id=actor["id"],
@@ -312,6 +341,8 @@ class InMemoryRepository:
             "client_name": client.get("name", "Unknown Client"),
             "code_prefix": row["code_prefix"],
             "release_profile": row.get("release_profile", "default"),
+            "license_days": row.get("license_days"),
+            "deployment_model": row.get("deployment_model", "local-docker"),
             "max_installations": row["max_installations"],
             "used_installations": row["used_installations"],
             "status": _code_status(row, now),
@@ -363,6 +394,8 @@ class InMemoryRepository:
             "code_prefix": raw_code[:10],
             "code_hash": hash_access_code(raw_code, self.pepper),
             "release_profile": data.get("release_profile", "default"),
+            "license_days": data.get("license_days"),
+            "deployment_model": data.get("deployment_model", "local-docker"),
             "request_id": request_id,
             "max_installations": data["max_installations"],
             "used_installations": 0,
@@ -385,6 +418,8 @@ class InMemoryRepository:
                 "client_id": row["client_id"],
                 "code_prefix": row["code_prefix"],
                 "max_installations": row["max_installations"],
+                "license_days": row["license_days"],
+                "deployment_model": row["deployment_model"],
                 "capability_count": len(cap_ids),
             },
         )
@@ -518,7 +553,13 @@ class InMemoryRepository:
         now = self.clock()
         client = self.clients.get(code_row["client_id"])
         status = _code_status(code_row, now)
-        if (status != "active" and not (distribution and status == "exhausted")) or not client or client["status"] != "active":
+        dup = next(
+            (i for i in self.installations.values() if i["code_id"] == code_row["id"] and i["machine_id"] == machine_id),
+            None,
+        )
+        # A computer that is already activated can use the code again until its LICENSE ends, also when the code itself has expired or is used up.
+        renewing = bool(distribution and dup and dup["status"] == "active" and status != "revoked" and license_end(dup, code_row) > now)
+        if (status != "active" and not renewing) or not client or client["status"] != "active":
             reason = "client_suspended" if (client and client["status"] != "active") else status
             self._append_audit(
                 actor_type="cli",
@@ -532,10 +573,6 @@ class InMemoryRepository:
             raise PermissionError("This access code is not valid.")
 
         # Prevent duplicate redemption by same machine_id
-        dup = next(
-            (i for i in self.installations.values() if i["code_id"] == code_row["id"] and i["machine_id"] == machine_id),
-            None,
-        )
         if dup and not distribution:
             self._append_audit(
                 actor_type="cli",
@@ -567,16 +604,16 @@ class InMemoryRepository:
             raise PermissionError("This access code is not valid.")
 
         if distribution:
-            if dup and dup["status"] != "active":
-                raise PermissionError("This access code is not valid.")
-            if not dup and status != "active":
+            if dup and not renewing:
                 raise PermissionError("This access code is not valid.")
             actual = sorted(f'{cap["pack_slug"]}/{cap["capability_slug"]}' for cap in caps)
             if distribution == "commit" and actual != sorted(req.get("expected_capabilities") or []):
                 raise PermissionError("This access code is not valid.")
             if distribution == "preview" or dup:
                 return {"activation_id": dup["id"] if dup else None, "client": {"id": client["id"], "name": client["name"]},
-                        "capabilities": caps, "expires_at": code_row["expires_at"], "profile": code_row.get("release_profile", "default")}
+                        "capabilities": caps, "expires_at": license_end(dup, code_row) if dup else new_license_end(code_row, now),
+                        "license_days": code_row.get("license_days"), "deployment_model": code_row.get("deployment_model", "local-docker"),
+                        "profile": code_row.get("release_profile", "default")}
 
         code_row["used_installations"] += 1
         inst = {
@@ -591,6 +628,7 @@ class InMemoryRepository:
             "activated_at": now,
             "last_seen_at": now,
             "revoked_at": None,
+            "license_expires_at": new_license_end(code_row, now),
         }
         self.installations[inst["id"]] = inst
 
@@ -608,7 +646,9 @@ class InMemoryRepository:
             "client": {"id": client["id"], "name": client["name"]},
             "capabilities": caps,
             "profile": code_row.get("release_profile", "default"),
-            "expires_at": code_row["expires_at"],
+            "license_days": code_row.get("license_days"),
+            "deployment_model": code_row.get("deployment_model", "local-docker"),
+            "expires_at": inst["license_expires_at"],
             "distribution": {"registry_host": None, "repositories": [], "manifest_ready": False},
         }
 
@@ -618,7 +658,7 @@ class InMemoryRepository:
             raise PermissionError("Inactive installation.")
         code = self.codes.get(inst["code_id"])
         client = self.clients.get(inst["client_id"])
-        if not code or _code_status(code, self.clock()) in ("revoked", "expired") or not client or client["status"] != "active":
+        if not code or code["revoked_at"] is not None or license_end(inst, code) <= self.clock() or not client or client["status"] != "active":
             raise PermissionError("Inactive installation.")
         capabilities = []
         for cid in self.code_caps.get(code["id"], []):
@@ -629,4 +669,24 @@ class InMemoryRepository:
             capabilities.append(f'{pack["slug"]}/{cap["slug"]}')
         if not capabilities:
             raise PermissionError("Inactive capability.")
-        return {"client_id": client["id"], "capabilities": sorted(capabilities), "expires_at": code["expires_at"], "profile": code.get("release_profile", "default")}
+        return {"client_id": client["id"], "capabilities": sorted(capabilities), "expires_at": license_end(inst, code), "profile": code.get("release_profile", "default")}
+
+    def distribution_license(self, activation_id: str) -> dict[str, Any]:
+        inst = self.installations.get(activation_id)
+        if not inst:
+            raise PermissionError("Unknown installation.")
+        return license_state(inst, self.codes[inst["code_id"]], self.clients[inst["client_id"]])
+
+    def open_codes(self) -> list[dict[str, Any]]:
+        now = self.clock()
+        out = []
+        for code in self.codes.values():
+            if _code_status(code, now) != "active":
+                continue
+            caps = [self.capabilities[cid] for cid in self.code_caps.get(code["id"], [])]
+            out.append({
+                "client_id": code["client_id"],
+                "capabilities": sorted(f'{self.packs[c["pack_id"]]["slug"]}/{c["slug"]}' for c in caps),
+                "profile": code.get("release_profile", "default"),
+            })
+        return out

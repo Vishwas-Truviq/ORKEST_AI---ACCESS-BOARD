@@ -22,3 +22,8 @@ services:
         generateValue: true
       - key: CORS_ORIGINS
         sync: false
+      # The license server's address and the token both sides share.
+      - key: DISTRIBUTION_SERVICE_URL
+        sync: false
+      - key: DISTRIBUTION_SERVICE_TOKEN
+        sync: false

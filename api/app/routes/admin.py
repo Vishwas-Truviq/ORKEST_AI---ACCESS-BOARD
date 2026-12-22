@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from ..deps import get_repo, require_admin
 from ..config import Settings, get_settings
-from ..distribution import selected_capabilities, release_profiles, start_release_build, get_release_build
+from ..distribution import build_status, distribution_options, release_profiles, selected_capabilities, start_release_build
 from ..repository import DuplicateRequestError, Repository
 from ..schemas import (
     AccessCodeCreated,
@@ -147,6 +149,19 @@ def list_codes(
     return repo.list_codes(search=search, status=status_filter, client_id=client_id)
 
 
+@router.get("/distribution/options")
+def list_distribution_options(
+    user: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    if not settings.distribution_service_token:
+        return {"configured": False}
+    try:
+        return {"configured": True, **distribution_options(settings)}
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
 @router.post("/distribution/profiles")
 def list_distribution_profiles(
     body: AccessCodeCreate,
@@ -157,7 +172,7 @@ def list_distribution_profiles(
     if not settings.distribution_service_token:
         return {"configured": False, "profiles": []}
     try:
-        return {"configured": True, "profiles": release_profiles(settings, selected_capabilities(repo, body.capability_ids))}
+        return {"configured": True, "profiles": release_profiles(settings, selected_capabilities(repo, body.capability_ids), body.client_id)}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except RuntimeError as exc:
@@ -174,25 +189,33 @@ def trigger_distribution_build(
     if not settings.distribution_service_token:
         raise HTTPException(503, "Distribution service is not configured.")
     try:
-        return start_release_build(settings, selected_capabilities(repo, body.capability_ids))
+        return start_release_build(settings, {
+            "client_id": body.client_id,
+            "capabilities": selected_capabilities(repo, body.capability_ids),
+            "providers": body.providers.model_dump(),
+            "deployment_model": body.deployment_model,
+            "rebuild": body.rebuild,
+        })
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(503, str(exc)) from exc
 
 
-@router.get("/distribution/builds/{edition}")
+@router.get("/distribution/builds/{build_id}")
 def read_distribution_build(
-    edition: str,
+    build_id: str,
     user: AdminUser = Depends(require_admin),
     settings: Settings = Depends(get_settings),
 ) -> dict:
     if not settings.distribution_service_token:
         raise HTTPException(503, "Distribution service is not configured.")
-    if not edition or len(edition) > 64 or not all(ch.isalnum() or ch == "-" for ch in edition):
-        raise HTTPException(400, "Invalid edition identifier.")
+    if not re.fullmatch(r"b[0-9a-f]{16}", build_id):
+        raise HTTPException(400, "Invalid build identifier.")
     try:
-        return get_release_build(settings, edition)
+        return build_status(settings, build_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(503, str(exc)) from exc
 
@@ -206,9 +229,9 @@ def create_code(
 ) -> dict:
     try:
         if settings.distribution_service_token:
-            profiles = release_profiles(settings, selected_capabilities(repo, body.capability_ids))
-            if not any(profile["profile"] == body.release_profile for profile in profiles):
-                raise ValueError("No verified release matches the selected capabilities and provider profile.")
+            profiles = release_profiles(settings, selected_capabilities(repo, body.capability_ids), body.client_id)
+            if not any(p["profile"] == body.release_profile and p.get("deploymentModel", "local-docker") == body.deployment_model for p in profiles):
+                raise ValueError("This client has no ready image for the selected technologies and options. Build it first.")
         return repo.create_code(body.model_dump(), _actor(user))
     except DuplicateRequestError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None

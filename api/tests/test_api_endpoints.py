@@ -148,7 +148,7 @@ def test_distribution_preview_commit_retry_and_revocation(client, monkeypatch):
     from app.routes import admin
     settings = client.app.dependency_overrides[get_settings]()
     settings.distribution_service_token = "fixture-distribution-token-" + "x" * 32
-    monkeypatch.setattr(admin, "release_profiles", lambda cfg, caps: [{"profile": "default"}] if caps == ["temporal/temporal-e2e"] else [])
+    monkeypatch.setattr(admin, "release_profiles", lambda cfg, caps, client_id: [{"profile": "default"}] if caps == ["temporal/temporal-e2e"] else [])
     headers = {"Authorization": f"Bearer {_make_token()}"}
     company = client.post("/api/v1/admin/clients", headers=headers, json={"name": "Temporal buyer"}).json()
     packs = client.get("/api/v1/admin/packs", headers=headers).json()

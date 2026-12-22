@@ -43,6 +43,8 @@ export interface AccessCode {
   client_name: string;
   code_prefix: string;
   release_profile: string;
+  license_days: number | null;
+  deployment_model: string;
   max_installations: number;
   used_installations: number;
   status: 'active' | 'revoked' | 'expired' | 'exhausted';
@@ -74,6 +76,7 @@ export interface Installation {
   activated_at: string;
   last_seen_at: string;
   revoked_at: string | null;
+  license_expires_at: string | null;
 }
 
 export interface AuditEntry {
@@ -106,7 +109,33 @@ export interface DashboardData {
   recent_audit: AuditEntry[];
 }
 
+export interface DistributionOption {
+  id: string;
+  label: string;
+  available: boolean;
+}
+
+/** What can be chosen for a client. The server decides what is available; the console never guesses. */
+export interface DistributionOptions {
+  configured: boolean;
+  auth?: DistributionOption[];
+  memory?: DistributionOption[];
+  secrets?: DistributionOption[];
+  deployment?: DistributionOption[];
+  builder?: boolean;
+  cli_download_url?: string | null;
+}
+
+export interface ReleaseBuildOrder {
+  client_id: string;
+  capability_ids: string[];
+  providers: { auth: string; memory: string; secrets: string };
+  deployment_model: string;
+  rebuild?: boolean;
+}
+
 export interface ReleaseProfile {
+  deploymentModel?: string;
   edition: string;
   profile: string;
   version: string;
@@ -116,6 +145,8 @@ export interface ReleaseProfile {
 }
 
 export interface ReleaseBuildStatus {
+  /** null when the images were already there. */
+  id: string | null;
   edition: string;
   state: 'queued' | 'running' | 'ready' | 'failed';
   phase?: string;

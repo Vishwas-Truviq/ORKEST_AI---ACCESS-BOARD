@@ -86,7 +86,10 @@ class AccessCodeCreate(BaseModel):
     release_profile: str = Field(default="default", min_length=1, max_length=160)
     request_id: str | None = Field(default=None, pattern=r"^[0-9a-fA-F-]{36}$")
     max_installations: int = Field(default=1, ge=1, le=1000)
+    # How long the code can be used to activate a computer, and how long each activated computer is licensed. They are not the same.
     expires_in_days: int = Field(default=30, ge=1, le=1095)
+    license_days: int = Field(default=365, ge=1, le=1095)
+    deployment_model: str = Field(default="local-docker", pattern=r"^[a-z0-9][a-z0-9-]{0,40}$")
 
 
 class AccessCodeOut(BaseModel):
@@ -95,6 +98,8 @@ class AccessCodeOut(BaseModel):
     client_name: str
     code_prefix: str
     release_profile: str = "default"
+    license_days: int | None = None
+    deployment_model: str = "local-docker"
     max_installations: int
     used_installations: int
     status: Literal["active", "revoked", "expired", "exhausted"]
@@ -130,6 +135,7 @@ class InstallationOut(BaseModel):
     activated_at: datetime
     last_seen_at: datetime
     revoked_at: datetime | None
+    license_expires_at: datetime | None = None
 
 
 class AuditEntryOut(BaseModel):
@@ -198,5 +204,15 @@ class DistributionGrantRequest(BaseModel):
     activation_id: str = Field(min_length=1, max_length=80)
 
 
+class ProviderChoice(BaseModel):
+    auth: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,47}$")
+    memory: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,47}$")
+    secrets: str = Field(default="openbao", pattern=r"^[a-z0-9][a-z0-9-]{0,47}$")
+
+
 class BuildReleaseRequest(BaseModel):
+    client_id: str = Field(min_length=1, max_length=64)
     capability_ids: list[str] = Field(min_length=1)
+    providers: ProviderChoice
+    deployment_model: str = Field(default="local-docker", pattern=r"^[a-z0-9][a-z0-9-]{0,40}$")
+    rebuild: bool = False

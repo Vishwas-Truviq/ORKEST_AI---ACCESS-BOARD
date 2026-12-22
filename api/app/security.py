@@ -9,9 +9,18 @@ import secrets
 import time
 from threading import RLock
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 CODE_FORMAT_RE = re.compile(r"^ork_[A-Za-z0-9_-]{43}$")
+
+
+@lru_cache(maxsize=4)
+def _jwks_client(url: str) -> Any:
+    """One client per address, so its key cache is used instead of asking Supabase for the keys on every request."""
+    import jwt
+
+    return jwt.PyJWKClient(url)
 
 
 def validate_pepper(pepper: str) -> None:
@@ -202,8 +211,7 @@ def verify_supabase_jwt(token: str, *, supabase_url: str, jwt_secret: str) -> di
 
     if alg in ("RS256", "ES256") and supabase_url:
         jwks_url = f"{supabase_url.rstrip('/')}/auth/v1/.well-known/jwks.json"
-        jwk_client = jwt.PyJWKClient(jwks_url)
-        signing_key = jwk_client.get_signing_key_from_jwt(token)
+        signing_key = _jwks_client(jwks_url).get_signing_key_from_jwt(token)
         return jwt.decode(
             token,
             signing_key.key,

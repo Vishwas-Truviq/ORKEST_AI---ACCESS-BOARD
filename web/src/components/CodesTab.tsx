@@ -2,10 +2,19 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
-import type { AccessCode, AccessCodeCreated, BusinessClient, Installation, TechnologyPack, ReleaseBuildStatus, ReleaseProfile } from '../lib/types';
-import { expiryFromDays, formatUtcDate, orderFingerprint, parseDays, parseInstallations, supportReference } from '../lib/issuance';
+import type { AccessCode, AccessCodeCreated, BusinessClient, DistributionOption, DistributionOptions, Installation, TechnologyPack, ReleaseBuildStatus, ReleaseProfile } from '../lib/types';
+import {
+  LICENSE_LENGTHS, expiryFromDays, formatUtcDate, licenseLabel, orderFingerprint, parseDays, parseInstallations, setupEmail, supportReference,
+} from '../lib/issuance';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Toast, type ToastMessage } from './Toast';
+
+const BUILD_POLL_MS = 5000;
+/** A build goes on when the console cannot ask about it for a moment, so one failed check does not end the wait. */
+const BUILD_POLL_MAX_FAILURES = 12;
+type Choices = { auth: string; memory: string; secrets: string; deployment: string };
+const firstAvailable = (list?: DistributionOption[]) => list?.find((o) => o.available)?.id ?? '';
+const labelOf = (list: DistributionOption[] | undefined, id: string) => list?.find((o) => o.id === id)?.label ?? id;
 
 interface CodesTabProps {
   token: string;
@@ -39,6 +48,10 @@ export function CodesTab({ token }: CodesTabProps) {
   const [missingRelease, setMissingRelease] = useState(false);
   const [buildingRelease, setBuildingRelease] = useState(false);
   const [buildStatus, setBuildStatus] = useState<ReleaseBuildStatus | null>(null);
+  const [buildNote, setBuildNote] = useState('');
+  const [options, setOptions] = useState<DistributionOptions | null>(null);
+  const [choices, setChoices] = useState<Choices>({ auth: '', memory: '', secrets: '', deployment: '' });
+  const [licenseDays, setLicenseDays] = useState(365);
   const [requestId, setRequestId] = useState('');
   const [createdCode, setCreatedCode] = useState<AccessCodeCreated | null>(null);
   const [copied, setCopied] = useState(false);
@@ -46,7 +59,7 @@ export function CodesTab({ token }: CodesTabProps) {
   const buildPollRef = useRef<number | null>(null);
   // Snapshot of the order the one-time code belongs to, so it stays correct while a new wizard is edited.
   const [createdContext, setCreatedContext] = useState<{
-    clientName: string; capabilities: string[]; profile: string; seats: number; expires: string; requestId: string;
+    clientName: string; capabilities: string[]; setup: string; license: string; cliUrl: string | null; seats: number; expires: string; requestId: string;
   } | null>(null);
   const [affected, setAffected] = useState<{ loading: boolean; items: Installation[]; error: string }>({
     loading: false, items: [], error: '',
@@ -77,7 +90,7 @@ export function CodesTab({ token }: CodesTabProps) {
 
   const stopBuildPoll = useCallback(() => {
     if (buildPollRef.current !== null) {
-      window.clearInterval(buildPollRef.current);
+      window.clearTimeout(buildPollRef.current);
       buildPollRef.current = null;
     }
   }, []);
@@ -91,7 +104,22 @@ export function CodesTab({ token }: CodesTabProps) {
     setMissingRelease(false);
     setBuildingRelease(false);
     setBuildStatus(null);
+    setBuildNote('');
   }, [cancelPendingPreview, stopBuildPoll]);
+
+  const loadOptions = useCallback(async () => {
+    try {
+      const next = await api.distributionOptions(token);
+      setOptions(next);
+      setChoices({
+        auth: firstAvailable(next.auth), memory: firstAvailable(next.memory),
+        secrets: firstAvailable(next.secrets), deployment: firstAvailable(next.deployment),
+      });
+    } catch (err) {
+      setOptions(null);
+      setError(err instanceof Error ? err.message : 'Unable to load the installation options.');
+    }
+  }, [token]);
 
   useEffect(() => {
     return () => {
@@ -134,6 +162,7 @@ export function CodesTab({ token }: CodesTabProps) {
     selectionRef.current = { client: selectedClientId, caps: [...selectedCapIds].sort().join(',') };
   }, [selectedClientId, selectedCapIds]);
 
+
   useEffect(() => {
     if (!revokeTarget) {
       setAffected({ loading: false, items: [], error: '' });
@@ -167,7 +196,7 @@ export function CodesTab({ token }: CodesTabProps) {
   const closeWizard = () => {
     if (generating) return;
     wizardGenRef.current += 1;
-    cancelPendingPreview();
+    resetReleaseSelection();
     setShowWizard(false);
     setError('');
     window.setTimeout(() => openBtnRef.current?.focus(), 0);
@@ -176,16 +205,15 @@ export function CodesTab({ token }: CodesTabProps) {
   const startWizard = () => {
     if (generating) return;
     wizardGenRef.current += 1;
-    cancelPendingPreview();
+    resetReleaseSelection();
+    void loadOptions();
+    setLicenseDays(365);
     setRequestId(crypto.randomUUID());
     requestFingerprintRef.current = '';
     setShowWizard(true);
     setStep(1);
     setSelectedClientId(clients[0]?.id || '');
     setSelectedCapIds([]);
-    setCatalogConfigured(false);
-    setReleaseProfiles([]);
-    setReleaseProfile('default');
     setMaxInstallationsDraft('1');
     setExpiresInDaysDraft('30');
     setMaxInstallationsError(null);
@@ -198,6 +226,12 @@ export function CodesTab({ token }: CodesTabProps) {
     setSelectedClientId(nextClientId);
     resetReleaseSelection();
     setError('');
+  };
+
+  const changeChoice = (kind: keyof Choices, value: string) => {
+    resetReleaseSelection();
+    setError('');
+    setChoices((prev) => ({ ...prev, [kind]: value }));
   };
 
   const toggleCapability = (capId: string) => {
@@ -237,8 +271,11 @@ export function CodesTab({ token }: CodesTabProps) {
       }
       setCatalogConfigured(catalog.configured);
       setReleaseProfiles(catalog.profiles);
-      setReleaseProfile(catalog.profiles[0]?.profile ?? 'default');
-      if (catalog.configured && !catalog.profiles.length) {
+      const match = catalog.profiles.find((r) =>
+        r.providers.auth === choices.auth && r.providers.memory === choices.memory && r.providers.secrets === choices.secrets &&
+        (r.deploymentModel ?? 'local-docker') === choices.deployment);
+      setReleaseProfile(match?.profile ?? 'default');
+      if (catalog.configured && !match) {
         setMissingRelease(true);
         setError('');
         return;
@@ -281,6 +318,8 @@ export function CodesTab({ token }: CodesTabProps) {
       profile: releaseProfile,
       installations: valid.maxInstallations,
       days: valid.expiresInDays,
+      licenseDays,
+      deployment: choices.deployment,
     });
     if (requestFingerprintRef.current === fingerprint && requestId) return requestId;
     const fresh = crypto.randomUUID();
@@ -292,7 +331,7 @@ export function CodesTab({ token }: CodesTabProps) {
   const handleProceedToReview = () => {
     setError('');
     if (catalogConfigured && !releaseProfiles.some((r) => r.profile === releaseProfile)) {
-      setError('Please select a verified deployment and provider profile before continuing.');
+      setError('The images for this client are not ready. Go back and build them first.');
       return;
     }
     const valid = validateLimits();
@@ -314,7 +353,11 @@ export function CodesTab({ token }: CodesTabProps) {
     const context = {
       clientName: selectedClient?.name || '—',
       capabilities: selectedCaps.map((c) => `${c.packName}: ${c.name}`),
-      profile: releaseProfile,
+      setup: options?.configured
+        ? `${labelOf(options.auth, choices.auth)}, ${labelOf(options.memory, choices.memory)}, ${labelOf(options.secrets, choices.secrets)}, ${labelOf(options.deployment, choices.deployment)}`
+        : 'not connected to the image server',
+      license: licenseLabel(licenseDays),
+      cliUrl: options?.cli_download_url ?? null,
       seats: valid.maxInstallations,
       expires: expiryFromDays(valid.expiresInDays),
       requestId: orderRequestId,
@@ -327,6 +370,8 @@ export function CodesTab({ token }: CodesTabProps) {
         capability_ids: selectedCapIds,
         max_installations: valid.maxInstallations,
         expires_in_days: valid.expiresInDays,
+        license_days: licenseDays,
+        deployment_model: choices.deployment || 'local-docker',
         release_profile: releaseProfile,
         request_id: orderRequestId,
       });
@@ -352,80 +397,80 @@ export function CodesTab({ token }: CodesTabProps) {
     }
   };
 
-  const handleBuildRelease = async () => {
+  const buildReady = async () => {
+    stopBuildPoll();
+    setBuildingRelease(false);
+    setBuildNote('');
+    setMissingRelease(false);
+    notify('success', 'The images are ready. Continuing.');
+    await checkRelease();
+  };
+
+  const buildFailed = (message: string) => {
+    stopBuildPoll();
+    setBuildingRelease(false);
+    setBuildNote('');
+    setError(message);
+  };
+
+  const pollBuild = (id: string, gen: number, failures = 0) => {
+    stopBuildPoll();
+    const timer = window.setTimeout(async () => {
+      // Any change of the order, or closing the wizard, stops the poll; an answer that arrives after that is dropped.
+      const current = () => wizardGenRef.current === gen && buildPollRef.current === timer;
+      try {
+        const next = await api.getBuildStatus(token, id);
+        if (!current()) return;
+        setBuildStatus(next);
+        setBuildNote('');
+        if (next.state === 'ready') await buildReady();
+        else if (next.state === 'failed') buildFailed(next.error || 'The build failed.');
+        else pollBuild(id, gen);
+      } catch (err) {
+        if (!current()) return;
+        const message = err instanceof Error ? err.message : 'Unable to check the build.';
+        if ((err as { status?: number }).status === 404) buildFailed(message);
+        else if (failures + 1 >= BUILD_POLL_MAX_FAILURES) {
+          buildFailed(`${message} The build may still be running. Press the build button to look again; it does not start a second one.`);
+        } else {
+          setBuildNote('The server did not answer just now. Trying again…');
+          pollBuild(id, gen, failures + 1);
+        }
+      }
+    }, BUILD_POLL_MS);
+    buildPollRef.current = timer;
+  };
+
+  const handleBuildRelease = async (rebuild = false) => {
     if (selectedCapIds.length === 0 || buildingRelease) return;
     stopBuildPoll();
     const gen = wizardGenRef.current;
-    const capsSnapshot = [...selectedCapIds].sort();
+    const seq = previewSeqRef.current;
     setBuildingRelease(true);
+    setBuildStatus(null);
     setError('');
     try {
-      const initial = await api.startBuild(token, capsSnapshot);
-      if (wizardGenRef.current !== gen) return;
+      const { deployment, ...providers } = choices;
+      const initial = await api.startBuild(token, {
+        client_id: selectedClientId, capability_ids: [...selectedCapIds].sort(), providers, deployment_model: deployment, rebuild,
+      });
+      if (wizardGenRef.current !== gen || previewSeqRef.current !== seq) return;
       setBuildStatus(initial);
-      if (initial.state === 'ready') {
-        setBuildingRelease(false);
-        setMissingRelease(false);
-        await checkRelease();
-        return;
-      }
-      if (initial.state === 'failed') {
-        setBuildingRelease(false);
-        setError(initial.error || 'Release build failed.');
-        return;
-      }
-      buildPollRef.current = window.setInterval(async () => {
-        try {
-          const next = await api.getBuildStatus(token, initial.edition);
-          if (wizardGenRef.current !== gen) {
-            stopBuildPoll();
-            return;
-          }
-          setBuildStatus(next);
-          if (next.state === 'ready') {
-            stopBuildPoll();
-            setBuildingRelease(false);
-            setMissingRelease(false);
-            notify('success', `Release ${next.edition} is ready. Continuing to configuration.`);
-            await checkRelease();
-          } else if (next.state === 'failed') {
-            stopBuildPoll();
-            setBuildingRelease(false);
-            setError(next.error || 'Release build failed.');
-          }
-        } catch (pollErr) {
-          stopBuildPoll();
-          setBuildingRelease(false);
-          setError(pollErr instanceof Error ? pollErr.message : 'Unable to check release build status.');
-        }
-      }, 5000);
+      if (initial.state === 'ready') await buildReady();
+      else if (initial.state === 'failed' || !initial.id) buildFailed(initial.error || 'The build failed.');
+      else pollBuild(initial.id, gen);
     } catch (err) {
-      if (wizardGenRef.current !== gen) return;
-      setBuildingRelease(false);
-      setError(err instanceof Error ? err.message : 'Unable to start release build.');
+      if (wizardGenRef.current !== gen || previewSeqRef.current !== seq) return;
+      buildFailed(err instanceof Error ? err.message : 'Unable to start the build.');
     }
   };
 
   const copyClientEmail = async (code: string) => {
-    const client = createdContext?.clientName || 'Team';
-    const packsText = createdContext?.capabilities.join(', ') || 'your selected Orkest-AI packs';
-    const text = [
-      `Hi ${client},`,
-      '',
-      `Your Orkest-AI workspace is ready (${packsText}).`,
-      '',
-      'Setup (takes ~2 minutes, requires Docker Desktop):',
-      '1. Install the Orkest CLI:',
-      '   npm install -g https://8443-agrjopigjr2uwkyto6s7l5hd6u.instabox.tech/download/orkest-cli.tgz',
-      '2. Run the installer and enter your access code when prompted:',
-      '   orkest install',
-      '',
-      `Access Code (one-time, keep private):`,
-      code,
-      '',
-      'When prompted, paste your AI model API key and save the one-time OpenBao unseal keys shown on screen.',
-      'Your browser will open Orkest-AI Studio automatically at http://127.0.0.1:4100.',
-    ].join('\n');
+    if (!createdContext) return;
+    const text = setupEmail({
+      client: createdContext.clientName, capabilities: createdContext.capabilities, code,
+      useBy: createdContext.expires, license: createdContext.license, cliUrl: createdContext.cliUrl,
+    });
     try {
       await navigator.clipboard.writeText(text);
       setEmailCopied(true);
@@ -482,9 +527,13 @@ export function CodesTab({ token }: CodesTabProps) {
             <ul className="field-help" style={{ margin: '6px 0', paddingLeft: 18 }}>
               <li>Client: {createdContext.clientName}</li>
               <li>Purchased: {createdContext.capabilities.join(', ')}</li>
-              <li>Provider profile: {createdContext.profile}</li>
+              <li>Setup: {createdContext.setup}</li>
+              <li>License: {createdContext.license}, from the day of installation</li>
               <li>Permitted installations: {createdContext.seats}</li>
-              <li>Expires: {createdContext.expires}</li>
+              <li>Code must be used by: {createdContext.expires}</li>
+              {!createdContext.cliUrl && (
+                <li>The Orkest command package is not on the download server. Send the client the orkest-cli.tgz file with the setup email.</li>
+              )}
               <li>Order reference: <code>{createdContext.requestId}</code></li>
             </ul>
           )}
@@ -532,7 +581,7 @@ export function CodesTab({ token }: CodesTabProps) {
           <div className="stepper" aria-label="Code generation steps">
             <div className="step-item" data-active={step === 1}>1. Select Client</div>
             <div className="step-item" data-active={step === 2}>2. Select Capabilities</div>
-            <div className="step-item" data-active={step === 3}>3. Installations &amp; Expiry</div>
+            <div className="step-item" data-active={step === 3}>3. Installations &amp; License</div>
             <div className="step-item" data-active={step === 4}>4. Review &amp; Issue</div>
           </div>
 
@@ -617,6 +666,44 @@ export function CodesTab({ token }: CodesTabProps) {
                       ))}
                   </fieldset>
                 ))}
+              {!options && (
+                <p role="status">
+                  The installation options are not loaded.{' '}
+                  <button type="button" className="btn btn-sm" onClick={() => { setError(''); void loadOptions(); }}>
+                    Load again
+                  </button>
+                </p>
+              )}
+              {options?.configured && (
+                <fieldset style={{ border: '1px solid var(--border)', borderRadius: 6, padding: 16, marginBottom: 16 }}>
+                  <legend style={{ fontWeight: 700, padding: '0 6px' }}>How it is installed</legend>
+                  {([
+                    ['auth', 'Sign-in', options.auth],
+                    ['memory', 'Project memory', options.memory],
+                    ['secrets', 'Secret store', options.secrets],
+                    ['deployment', 'Where it runs', options.deployment],
+                  ] as const).map(([kind, label, list]) => (
+                    <div className="field-group" key={kind}>
+                      <label className="field-label" htmlFor={`wizard-${kind}`}>
+                        {label}
+                      </label>
+                      <select
+                        id={`wizard-${kind}`}
+                        className="select"
+                        value={choices[kind]}
+                        onChange={(e) => changeChoice(kind, e.target.value)}
+                      >
+                        {(list ?? []).map((o) => (
+                          <option key={o.id} value={o.id} disabled={!o.available}>
+                            {o.label}
+                            {o.available ? '' : ' (not available yet)'}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ))}
+                </fieldset>
+              )}
               {missingRelease && (
                 <div
                   role="status"
@@ -628,12 +715,18 @@ export function CodesTab({ token }: CodesTabProps) {
                   }}
                 >
                   <p style={{ margin: '0 0 8px', fontWeight: 600 }}>
-                    Release not built yet for this capability combination.
+                    No verified release: this client&apos;s images are not built yet.
                   </p>
-                  {buildingRelease || (buildStatus && (buildStatus.state === 'queued' || buildStatus.state === 'running')) ? (
+                  {buildingRelease ? (
                     <p className="field-help" style={{ margin: 0 }}>
-                      Building release <code>{buildStatus?.edition || '…'}</code> — stage:{' '}
-                      <strong>{buildStatus?.phase || buildStatus?.state || 'queued'}</strong>. Checking every 5 seconds…
+                      Building the images for {selectedClient?.name}. Now: <strong>{buildStatus?.phase || 'starting'}</strong>.{' '}
+                      You can close this window: the build goes on, and the same choices show it again.
+                      {buildNote && (
+                        <>
+                          <br />
+                          {buildNote}
+                        </>
+                      )}
                       {buildStatus?.logTail && buildStatus.logTail.length > 0 && (
                         <>
                           <br />
@@ -647,7 +740,7 @@ export function CodesTab({ token }: CodesTabProps) {
                       className="btn btn-primary"
                       onClick={() => void handleBuildRelease()}
                     >
-                      Build Release Now (~3–5 min)
+                      Build This Client&apos;s Images
                     </button>
                   )}
                 </div>
@@ -658,7 +751,7 @@ export function CodesTab({ token }: CodesTabProps) {
                   type="button"
                   className="btn"
                   onClick={() => {
-                    cancelPendingPreview();
+                    resetReleaseSelection();
                     setStep(1);
                   }}
                 >
@@ -667,7 +760,7 @@ export function CodesTab({ token }: CodesTabProps) {
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={selectedCapIds.length === 0 || checkingRelease}
+                  disabled={selectedCapIds.length === 0 || checkingRelease || buildingRelease || !options}
                   onClick={() => void checkRelease()}
                 >
                   {checkingRelease ? 'Checking releases…' : 'Next: Configure Installations'}
@@ -679,24 +772,14 @@ export function CodesTab({ token }: CodesTabProps) {
           {step === 3 && (
             <div>
               {catalogConfigured ? (
-                <div className="field">
-                  <label className="field-label" htmlFor="release-profile">
-                    Deployment and provider configuration
-                  </label>
-                  <select
-                    className="input"
-                    id="release-profile"
-                    value={releaseProfile}
-                    onChange={(event) => setReleaseProfile(event.target.value)}
-                  >
-                    {releaseProfiles.map((release) => (
-                      <option key={release.profile} value={release.profile}>
-                        {release.edition} {release.version} | {release.providers.auth}, {release.providers.memory},{' '}
-                        {release.providers.secrets}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                <p className="field-help" role="status">
+                  This client&apos;s images are ready: <code>{selectedRelease?.edition} {selectedRelease?.version}</code>.{' '}
+                  {options?.builder && (
+                    <button type="button" className="btn btn-sm" onClick={() => { setStep(2); setMissingRelease(true); void handleBuildRelease(true); }}>
+                      Build again from the current source
+                    </button>
+                  )}
+                </p>
               ) : (
                 <p role="status">
                   Distribution is not connected. This code cannot install a signed customer release through the manager.
@@ -732,8 +815,27 @@ export function CodesTab({ token }: CodesTabProps) {
               </div>
 
               <div className="field-group">
+                <label htmlFor="wizard-license" className="field-label">
+                  License Length
+                </label>
+                <select
+                  id="wizard-license"
+                  className="select"
+                  value={licenseDays}
+                  onChange={(e) => setLicenseDays(Number(e.target.value))}
+                >
+                  {LICENSE_LENGTHS.map((l) => (
+                    <option key={l.days} value={l.days}>
+                      {l.label}
+                    </option>
+                  ))}
+                </select>
+                <span className="field-help">Counted for each computer from the day it is installed.</span>
+              </div>
+
+              <div className="field-group">
                 <label htmlFor="wizard-days" className="field-label">
-                  Valid For (Days)
+                  Access Code Valid For (Days)
                 </label>
                 <input
                   ref={daysInputRef}
@@ -755,7 +857,7 @@ export function CodesTab({ token }: CodesTabProps) {
                   </p>
                 ) : (
                   <span id="wizard-days-help" className="field-help">
-                    Whole number from 1 to 1,095 days (up to 3 years).
+                    How long the client has to install. Whole number from 1 to 1,095. This does not change the license length.
                   </span>
                 )}
               </div>
@@ -803,10 +905,10 @@ export function CodesTab({ token }: CodesTabProps) {
                           </td>
                         </tr>
                         <tr>
-                          <th>Required Providers</th>
+                          <th>How it is installed</th>
                           <td>
-                            Auth: {selectedRelease.providers.auth}, Memory: {selectedRelease.providers.memory}, Secrets:{' '}
-                            {selectedRelease.providers.secrets}
+                            Sign-in: {labelOf(options?.auth, choices.auth)}. Memory: {labelOf(options?.memory, choices.memory)}. Secret
+                            store: {labelOf(options?.secrets, choices.secrets)}. Runs: {labelOf(options?.deployment, choices.deployment)}
                           </td>
                         </tr>
                         <tr>
@@ -820,7 +922,11 @@ export function CodesTab({ token }: CodesTabProps) {
                       <td>{parsedMaxInst.value ?? '—'}</td>
                     </tr>
                     <tr>
-                      <th>Expires (UTC)</th>
+                      <th>License Length</th>
+                      <td>{licenseLabel(licenseDays)}, from the day of installation</td>
+                    </tr>
+                    <tr>
+                      <th>Code Must Be Used By (UTC)</th>
                       <td>{parsedDays.value !== null ? `${expiryFromDays(parsedDays.value)} (${parsedDays.value} days from today)` : '—'}</td>
                     </tr>
                   </tbody>
@@ -909,7 +1015,8 @@ export function CodesTab({ token }: CodesTabProps) {
                   <th>Capabilities</th>
                   <th>Installations</th>
                   <th>Status</th>
-                  <th>Expires (UTC)</th>
+                  <th>License</th>
+                  <th>Use by (UTC)</th>
                   <th>Action</th>
                 </tr>
               </thead>
@@ -927,6 +1034,7 @@ export function CodesTab({ token }: CodesTabProps) {
                     <td>
                       <span className={`status-pill status-${c.status}`}>{c.status}</span>
                     </td>
+                    <td>{licenseLabel(c.license_days)}</td>
                     <td>{formatUtcDate(c.expires_at)}</td>
                     <td>
                       {c.status !== 'revoked' ? (
@@ -954,7 +1062,7 @@ export function CodesTab({ token }: CodesTabProps) {
         title="Revoke Access Code"
         message={
           revokeTarget
-            ? `Revoking code ${revokeTarget.code_prefix}… for "${revokeTarget.client_name}" immediately prevents any new activations and invalidates future registry grant checks. It does not stop software already running; revoke an installation separately to end that session.`
+            ? `Revoking code ${revokeTarget.code_prefix}… for "${revokeTarget.client_name}" blocks new installations and image downloads now. It does not stop Orkest at once on the computers below: it stops there when the license can no longer be renewed, 7 days from now at the latest. An installation that does not renew online keeps working until its license end date.`
             : ''
         }
         confirmLabel="Revoke Access Code"

@@ -28,8 +28,49 @@ export function orderFingerprint(o: {
   profile: string;
   installations: number;
   days: number;
+  licenseDays: number;
+  deployment: string;
 }): string {
-  return JSON.stringify([o.clientId, [...o.capabilityIds].sort(), o.profile, o.installations, o.days]);
+  return JSON.stringify([o.clientId, [...o.capabilityIds].sort(), o.profile, o.installations, o.days, o.licenseDays, o.deployment]);
+}
+
+export const LICENSE_LENGTHS = [
+  { days: 30, label: '30 days (trial)' },
+  { days: 90, label: '90 days' },
+  { days: 180, label: '180 days' },
+  { days: 365, label: '1 year' },
+  { days: 730, label: '2 years' },
+  { days: 1095, label: '3 years' },
+];
+export const licenseLabel = (days: number | null | undefined) =>
+  days ? LICENSE_LENGTHS.find((l) => l.days === days)?.label ?? `${days} days` : 'ends with the code';
+
+/** The message the operator sends to the customer. Every command in it exists in the Orkest command line program. */
+export function setupEmail(o: { client: string; capabilities: string[]; code: string; useBy: string; license: string; cliUrl: string | null }): string {
+  return [
+    `Hi ${o.client},`,
+    '',
+    `Your Orkest-AI workspace is ready (${o.capabilities.join(', ')}).`,
+    '',
+    'You need Docker Desktop (running) and Node.js 22 or newer. The installation downloads several gigabytes.',
+    '',
+    '1. Install the Orkest command:',
+    o.cliUrl ? `   npm install -g ${o.cliUrl}` : '   npm install -g <the orkest-cli.tgz file you received from Truviq>',
+    '2. Install Orkest. It asks for the access code below and a few questions:',
+    '   orkest install',
+    '   It shows unseal keys once. Save them: you need them after every restart of the computer or of Docker.',
+    '3. Connect your coding agent, in one of two ways:',
+    '   - sign in with your own account, for example for Claude Code:  orkest connect claude',
+    '   - or give your API key when the installer asks for it',
+    '4. Open Orkest-AI Studio:',
+    '   orkest open',
+    '',
+    'Access code (keep it private):',
+    o.code,
+    '',
+    `Use the code by ${o.useBy}. The license (${o.license}) starts when you install.`,
+    'Please install soon: the download is removed from our server one day after your installation.',
+  ].join('\n');
 }
 
 /** Calendar date in UTC, the single timezone used by preview, review, confirmation and list views. */

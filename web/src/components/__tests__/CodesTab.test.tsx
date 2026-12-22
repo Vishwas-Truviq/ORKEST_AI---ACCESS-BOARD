@@ -9,6 +9,9 @@ vi.mock('../../lib/api', () => ({
     listPacks: vi.fn(),
     listInstallations: vi.fn(),
     releaseProfiles: vi.fn(),
+    distributionOptions: vi.fn(),
+    startBuild: vi.fn(),
+    getBuildStatus: vi.fn(),
     createCode: vi.fn(),
     revokeCode: vi.fn(),
   },
@@ -34,8 +37,16 @@ const packs = [
   },
 ];
 const profile = (name: string) => ({
-  edition: 'ed', profile: name, version: '1.0', providers: { auth: 'a', memory: 'm', secrets: 's' }, modules: [], services: ['svc'],
+  edition: 'ed', profile: name, version: '1.0', providers: { auth: 'keycloak', memory: 'local', secrets: 'openbao' }, deploymentModel: 'local-docker', modules: [], services: ['svc'],
 });
+const option = (id: string, label: string, available = true) => ({ id, label, available });
+const distribution = {
+  configured: true, builder: true, cli_download_url: 'https://images.example.test/download/orkest-cli.tgz',
+  auth: [option('keycloak', 'Keycloak'), option('entra', 'Microsoft Entra ID', false)],
+  memory: [option('local', 'Local Memory Store'), option('qdrant', 'Qdrant', false)],
+  secrets: [option('openbao', 'OpenBao'), option('aws-secrets-manager', 'AWS Secrets Manager')],
+  deployment: [option('local-docker', 'With Docker'), option('kubernetes', 'Kubernetes cluster', false)],
+};
 
 const BTN = /^(Generate|Issue) Access Code$/;
 const openBtn = () => {
@@ -69,6 +80,7 @@ beforeEach(() => {
   m.listPacks.mockResolvedValue(packs);
   m.listInstallations.mockResolvedValue([]);
   m.releaseProfiles.mockResolvedValue({ configured: true, profiles: [profile('default')] });
+  m.distributionOptions.mockResolvedValue(distribution);
 });
 
 afterEach(() => vi.restoreAllMocks());
@@ -85,6 +97,7 @@ async function toStep2() {
   await openWizard();
   fireEvent.click(screen.getByRole('button', { name: /Next: Select Capabilities/ }));
   await screen.findByText(/Select the purchased capabilities/);
+  await screen.findByLabelText('Sign-in');
 }
 
 async function toStep3() {
@@ -140,17 +153,18 @@ describe('04 wizard race guards', () => {
     expect(signal!.aborted).toBe(true);
   });
 
-  it('clears the selected profile when the selection changes', async () => {
-    m.releaseProfiles.mockResolvedValueOnce({ configured: true, profiles: [profile('first'), profile('second')] });
+  it('uses the release of the current selection, not of an earlier one', async () => {
+    m.releaseProfiles.mockResolvedValueOnce({ configured: true, profiles: [profile('first')] });
     await toStep3();
-    fireEvent.change(screen.getByLabelText(/Deployment and provider/), { target: { value: 'second' } });
     fireEvent.click(screen.getByRole('button', { name: 'Back' }));
     fireEvent.click(screen.getByLabelText(/Alpha Two/));
-    expect(screen.queryByLabelText(/Deployment and provider/)).toBeNull();
     m.releaseProfiles.mockResolvedValueOnce({ configured: true, profiles: [profile('third')] });
+    m.createCode.mockResolvedValue(created());
     fireEvent.click(screen.getByRole('button', { name: /Next: Configure Installations/ }));
-    const select = (await screen.findByLabelText(/Deployment and provider/)) as HTMLSelectElement;
-    expect(select.value).toBe('third');
+    fireEvent.click(await screen.findByRole('button', { name: /Next: Review Details/ }));
+    await screen.findByText(/Review Before Generating/);
+    fireEvent.click(submit());
+    await waitFor(() => expect(m.createCode.mock.calls[0][1].release_profile).toBe('third'));
   });
 
   it('issues exactly once when Generate is double-clicked in one tick', async () => {
@@ -275,7 +289,7 @@ describe('08 installation limit validation', () => {
 
   it('shows each summary field once in review', async () => {
     await toStep4();
-    for (const label of ['Business Client', 'Purchased Capabilities', 'Permitted Installations', 'Expires']) {
+    for (const label of ['Business Client', 'Purchased Capabilities', 'Permitted Installations', 'License Length', 'Code Must Be Used By']) {
       expect(screen.getAllByText(new RegExp('^' + label)).length).toBe(1);
     }
     expect(screen.getAllByText(/Synthetic Client One/).length).toBe(1);
@@ -371,9 +385,130 @@ describe('24 operator clarity', () => {
     const dialog = await screen.findByRole('dialog');
     await within(dialog).findByText(/host-one/);
     expect(within(dialog).queryByText(/unrelated-host/)).toBeNull();
-    expect(dialog.textContent).toMatch(/not forcibly stopped|does not stop/);
+    expect(dialog.textContent).toMatch(/does not stop Orkest at once/);
+    expect(dialog.textContent).toMatch(/7 days from now at the latest/);
+    expect(dialog.textContent).toMatch(/does not renew online keeps working/);
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
     expect(m.revokeCode).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});
+
+describe('a client\'s own images', () => {
+  const next = () => fireEvent.click(screen.getByRole('button', { name: /Next: Configure Installations/ }));
+  const none = { configured: true, profiles: [] };
+
+  async function toMissing() {
+    m.releaseProfiles.mockResolvedValueOnce(none);
+    await toStep2();
+    fireEvent.click(screen.getByLabelText(/Alpha One/));
+    next();
+    return screen.findByRole('button', { name: /Build This Client/ });
+  }
+  /** Fake timers only from here on: the wizard before it needs real ones. */
+  const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  afterEach(() => vi.useRealTimers());
+
+  it('offers what works and shows the rest as not available yet', async () => {
+    await toStep2();
+    const list = (label: string) => [...(screen.getByLabelText(label) as HTMLSelectElement).options].map((o) => [o.text, o.disabled]);
+    expect(list('Sign-in')).toEqual([['Keycloak', false], ['Microsoft Entra ID (not available yet)', true]]);
+    expect(list('Project memory')[1]).toEqual(['Qdrant (not available yet)', true]);
+    expect(list('Secret store')).toEqual([['OpenBao', false], ['AWS Secrets Manager', false]]);
+    expect(list('Where it runs')[1]).toEqual(['Kubernetes cluster (not available yet)', true]);
+  });
+
+  it('orders the images with the chosen cloud secret store', async () => {
+    m.releaseProfiles.mockResolvedValueOnce(none);
+    await toStep2();
+    fireEvent.change(screen.getByLabelText('Secret store'), { target: { value: 'aws-secrets-manager' } });
+    fireEvent.click(screen.getByLabelText(/Alpha One/));
+    next();
+    m.startBuild.mockResolvedValue({ id: 'b1', edition: 'ed', state: 'queued', phase: 'waiting' });
+    const button = await screen.findByRole('button', { name: /Build This Client/ });
+    await act(async () => { fireEvent.click(button); });
+    expect(m.startBuild.mock.calls[0][1].providers).toEqual({ auth: 'keycloak', memory: 'local', secrets: 'aws-secrets-manager' });
+  });
+
+  it('builds for the chosen client and options, survives a failed check, and goes on by itself', async () => {
+    const button = await toMissing();
+    vi.useFakeTimers();
+    m.startBuild.mockResolvedValue({ id: 'b1', edition: 'ed', state: 'queued', phase: 'waiting for its turn' });
+    m.getBuildStatus
+      .mockResolvedValueOnce({ id: 'b1', edition: 'ed', state: 'running', phase: 'building studio-ed' })
+      .mockRejectedValueOnce(new Error('network'))
+      .mockResolvedValueOnce({ id: 'b1', edition: 'ed', state: 'ready' });
+    await act(async () => { fireEvent.click(button); });
+    expect(m.startBuild.mock.calls[0][1]).toEqual({
+      client_id: 'c1', capability_ids: ['cap1'], providers: { auth: 'keycloak', memory: 'local', secrets: 'openbao' }, deployment_model: 'local-docker', rebuild: false,
+    });
+    expect(screen.getByText('waiting for its turn')).toBeTruthy();
+    await tick();
+    expect(screen.getByText('building studio-ed')).toBeTruthy();
+    await tick();
+    expect(screen.getByText(/Trying again/)).toBeTruthy();
+    await tick();
+    expect(m.getBuildStatus).toHaveBeenCalledTimes(3);
+    expect(m.getBuildStatus.mock.calls[0][1]).toBe('b1');
+    expect(screen.getByLabelText(/Permitted Installations/)).toBeTruthy();
+    await tick();
+    expect(m.getBuildStatus).toHaveBeenCalledTimes(3);
+  });
+
+  it('shows why a build failed and lets the operator start again', async () => {
+    const button = await toMissing();
+    vi.useFakeTimers();
+    m.startBuild.mockResolvedValue({ id: 'b1', edition: 'ed', state: 'queued' });
+    m.getBuildStatus.mockResolvedValue({ id: 'b1', edition: 'ed', state: 'failed', error: 'Only 1 GB of disk space is free.' });
+    await act(async () => { fireEvent.click(button); });
+    await tick();
+    expect(screen.getByText(/Only 1 GB/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Build This Client/ })).toBeTruthy();
+  });
+
+  it('is not stuck after the wizard is closed or the order changes during a build', async () => {
+    const button = await toMissing();
+    vi.useFakeTimers();
+    m.startBuild.mockResolvedValue({ id: 'b1', edition: 'ed', state: 'queued' });
+    m.getBuildStatus.mockResolvedValue({ id: 'b1', edition: 'ed', state: 'ready' });
+    await act(async () => { fireEvent.click(button); });
+    fireEvent.click(screen.getByLabelText(/Alpha Two/));
+    await tick();
+    expect(m.getBuildStatus).not.toHaveBeenCalled();
+    m.releaseProfiles.mockResolvedValueOnce(none);
+    await act(async () => { next(); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Build This Client/ })); });
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await tick();
+    expect(m.getBuildStatus).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(openBtn()); });
+    expect(screen.queryByText(/Building the images/)).toBeNull();
+    expect(screen.queryByLabelText(/Permitted Installations/)).toBeNull();
+  });
+
+  it('sends the license length apart from the code\'s own deadline', async () => {
+    m.createCode.mockResolvedValue(created());
+    await toStep3();
+    fireEvent.change(screen.getByLabelText(/License Length/), { target: { value: '90' } });
+    fireEvent.change(screen.getByLabelText(/Valid For/), { target: { value: '14' } });
+    fireEvent.click(screen.getByRole('button', { name: /Next: Review Details/ }));
+    await screen.findByText(/90 days, from the day of installation/);
+    fireEvent.click(submit());
+    await waitFor(() => expect(m.createCode).toHaveBeenCalled());
+    expect(m.createCode.mock.calls[0][1]).toMatchObject({ license_days: 90, expires_in_days: 14, deployment_model: 'local-docker' });
+  });
+
+  it('writes a setup email with commands that exist and the real download address', async () => {
+    m.createCode.mockResolvedValue(created());
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    await toStep4();
+    fireEvent.click(submit());
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy Client Setup Email' }));
+    await screen.findByRole('button', { name: /Copied Setup Email/ });
+    const text = writeText.mock.calls[0][0] as string;
+    for (const part of ['npm install -g https://images.example.test/download/orkest-cli.tgz', 'orkest install', 'orkest connect claude', 'orkest open', SYNTHETIC_CODE, '1 year']) {
+      expect(text).toContain(part);
+    }
   });
 });

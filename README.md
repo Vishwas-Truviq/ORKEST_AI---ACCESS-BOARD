@@ -16,6 +16,7 @@ Enterprise licensing, access code generation, and installation monitoring for Or
    - `supabase/migrations/0002_seed_packs.sql` (seeds **Camunda**, **Temporal**, and **Kogito** packs and capabilities; packs remain fully configurable from the dashboard)
    - `supabase/migrations/0003_sync_capabilities.sql`
    - `supabase/migrations/0004_release_profiles.sql`
+   - `supabase/migrations/0005_license_length_and_deployment.sql` (apply it before you deploy the API version that needs it)
 3. Create an administrator user in **Authentication → Users**, set `app_metadata.role = "admin"`, and optionally add their email to `ADMIN_EMAILS` in `api/.env` (when set, `ADMIN_EMAILS` narrows access — it does not grant access without the `admin` role).
 
 ---
@@ -88,7 +89,7 @@ To connect existing vendor deployments:
 2. Configure the same randomly generated service token in the Board API as `DISTRIBUTION_SERVICE_TOKEN` and in the license server as `ORKEST_ACCESS_BOARD_TOKEN`. Use a secret manager. Never include the token in browser or customer settings.
 3. Set `DISTRIBUTION_SERVICE_URL` to the license server's HTTPS origin and `ORKEST_ACCESS_BOARD_URL` to the Board API's HTTPS origin. Local HTTP is accepted for isolated fixtures only on loopback.
 4. Publish a verified customer release with the distribution build script. The catalog requires a runtime signing-key fingerprint, a staged file inventory digest and the exact purchased module selection. Dummy releases are excluded.
-5. The operator selects the customer and purchased capabilities, checks available release profiles, selects one and generates an access code. The customer uses the regular distribution manager. A retry on the same installation identity does not consume a second seat. Revocation prevents new registry credentials. Previously delivered images and issued offline licenses remain subject to their existing validity periods.
+5. The operator selects the customer, the purchased capabilities, the sign-in, the memory and where it runs. If that client has no ready images, **Build This Client's Images** builds them. Then the operator chooses the license length and how long the code can be used, and generates the access code. The customer uses the regular distribution manager. A retry on the same installation identity does not consume a second seat. Revocation prevents new registry credentials at once. The vendor's copy of a client's images is removed one day after activation, unless a code with a free seat still needs it; build again to let the client download again.
 6. Deploy a single license-server process per state directory and configure trusted ingress rate limiting. The current file-backed registry credential store is not a distributed state store. If forwarded client addresses are needed, configure `ORKEST_TRUST_PROXY=true` plus `ORKEST_TRUSTED_PROXY_IPS` (the direct trusted proxy addresses). The ingress must replace incoming forwarding headers.
 
 When distribution is configured, the former public Board activation endpoint directs users to the distribution manager. The private preview, commit and grant endpoints require the vendor service token. The license server checks grant status before issuing each registry token. No access code is stored in plain text.
@@ -104,7 +105,7 @@ The in-memory fixture integration can be run from the parent source checkout wit
 
 **Duplicate issuance.** The web console sends one `request_id` per order. If a response is lost and the operator retries, the second request returns `409` without a code; the first code is in the code list. If its plaintext was never copied, revoke that prefix and issue a replacement.
 
-**Revoking a code is not ending a session.** Revoking a code blocks new activations and later registry-grant checks. It does not stop software that already activated, and it does not mark existing installations revoked. Revoke an installation separately to end that machine's authorization. The console lists the affected installations before it asks for confirmation.
+**Revoking a code is not ending a session.** Revoking a code blocks new activations and later registry-grant checks. An installation that renews its license online can renew for seven more days after its code or installation is revoked, or its client is suspended, and then stops. An installation that does not renew keeps the license it was given until its end date. The console lists the affected installations before it asks for confirmation.
 
 **Logs.** Security events use logger `orkest.board` and contain only keyed opaque identifiers (for example `client=3f9a…`) and activation UUIDs. Raw access codes, bearer tokens, machine names, e-mail addresses and client addresses are never logged.
 
