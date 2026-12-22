@@ -204,6 +204,13 @@ class DistributionGrantRequest(BaseModel):
     activation_id: str = Field(min_length=1, max_length=80)
 
 
+class DistributionBackup(BaseModel):
+    """`seq` is the number of the last audit entry in it; `data` is gzipped JSON in base64."""
+
+    seq: int = Field(ge=1)
+    data: str = Field(min_length=1, max_length=8_000_000, pattern=r"^[A-Za-z0-9+/]+={0,2}$")
+
+
 class ProviderChoice(BaseModel):
     auth: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,47}$")
     memory: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,47}$")

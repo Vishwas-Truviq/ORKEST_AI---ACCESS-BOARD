@@ -67,6 +67,7 @@ export const api = {
     if (status) qs.set('status', status);
     return request<AccessCode[]>(token, `/api/v1/admin/codes?${qs.toString()}`);
   },
+  distributionAwake: (token: string) => request<{ awake: boolean }>(token, '/api/v1/admin/distribution/awake'),
   distributionOptions: (token: string) => request<DistributionOptions>(token, '/api/v1/admin/distribution/options'),
   releaseProfiles: (token: string, payload: { client_id: string; capability_ids: string[] }, signal?: AbortSignal) =>
     request<{ configured: boolean; profiles: ReleaseProfile[] }>(token, '/api/v1/admin/distribution/profiles',

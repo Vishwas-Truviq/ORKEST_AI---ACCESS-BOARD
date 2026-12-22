@@ -17,6 +17,7 @@ Enterprise licensing, access code generation, and installation monitoring for Or
    - `supabase/migrations/0003_sync_capabilities.sql`
    - `supabase/migrations/0004_release_profiles.sql`
    - `supabase/migrations/0005_license_length_and_deployment.sql` (apply it before you deploy the API version that needs it)
+   - `supabase/migrations/0006_license_server_backups.sql` (the license server's records are copied here; without it only that backup is off)
 3. Create an administrator user in **Authentication → Users**, set `app_metadata.role = "admin"`, and optionally add their email to `ADMIN_EMAILS` in `api/.env` (when set, `ADMIN_EMAILS` narrows access — it does not grant access without the `admin` role).
 
 ---
@@ -100,6 +101,10 @@ The in-memory fixture integration can be run from the parent source checkout wit
 ## Administrator access, replicas and revocation
 
 **Who is an administrator.** Every `/api/v1/admin/*` call needs a Supabase JWT that is signed correctly, was issued by `SUPABASE_URL/auth/v1`, has audience `authenticated`, carries `sub`, `exp`, `iss` and `aud`, is unexpired, and has `app_metadata.role == "admin"`. If `ADMIN_EMAILS` is set, the token's email must also be on that list (a narrower policy, never a wider one). An operator *receives* access when the Supabase project owner sets `app_metadata.role = "admin"` for that user (and adds their email to `ADMIN_EMAILS` if used); they *lose* it when the role is removed or the email is taken off the list. Supabase access tokens expire on their own schedule (default one hour), so removal takes effect when the current token expires; for immediate removal also revoke the user's sessions in Supabase. Production role mapping remains an owner decision.
+
+**Signed out after 5 minutes.** The console signs the operator out after five minutes without mouse, keyboard or touch, also when the browser is closed and opened again later. It waits while images are being built and while a new access code is on the screen. This is a rule of the web page; the access token itself still ends on Supabase's schedule.
+
+**The build server (InstaBox) sleeps when nobody uses it.** Opening the dashboard wakes it. The uptime check on `/health` keeps only this API and the database awake.
 
 **Replicas and rate limits.** The activation rate limiter and lockout counters live in each API process. The supported topology is **one API instance**. Running N replicas multiplies the effective quota by N because the counters are not shared. The API therefore refuses to start when `EXPECTED_REPLICAS` is greater than 1, unless `ALLOW_PROCESS_LOCAL_RATE_LIMIT=true` acknowledges that a shared limit is enforced at the ingress. A database-backed atomic counter is not implemented; this bound is documented rather than qualified. Trusted proxy handling is explicit (`TRUST_PROXY`, `TRUSTED_PROXY_IPS`). Seat decisions do not depend on the limiter: they are decided inside one database transaction (`SELECT ... FOR UPDATE` on the code row plus a unique `(code_id, machine_id)` key), so two replicas racing for the last seat still grant exactly one.
 

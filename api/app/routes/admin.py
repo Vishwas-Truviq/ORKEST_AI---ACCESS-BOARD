@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import re
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 
 from ..deps import get_repo, require_admin
 from ..config import Settings, get_settings
-from ..distribution import build_status, distribution_options, release_profiles, selected_capabilities, start_release_build
+from ..distribution import build_status, distribution_options, release_profiles, selected_capabilities, start_release_build, wake_license_server
 from ..repository import DuplicateRequestError, Repository
 from ..schemas import (
     AccessCodeCreated,
@@ -38,10 +38,23 @@ def _actor(user: AdminUser) -> dict[str, str]:
 
 @router.get("/dashboard", response_model=DashboardOut)
 def get_dashboard(
+    background: BackgroundTasks,
     user: AdminUser = Depends(require_admin),
     repo: Repository = Depends(get_repo),
+    settings: Settings = Depends(get_settings),
 ) -> dict:
+    # An operator has just opened the board: the build server starts to wake up now, so it is ready when an order is made.
+    background.add_task(wake_license_server, settings)
     return repo.get_dashboard()
+
+
+@router.get("/distribution/awake")
+def distribution_awake(
+    user: AdminUser = Depends(require_admin),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Wakes the build server and says whether it answers. The console asks again until it does."""
+    return {"awake": not settings.distribution_service_token or wake_license_server(settings)}
 
 
 @router.get("/clients", response_model=list[ClientOut])

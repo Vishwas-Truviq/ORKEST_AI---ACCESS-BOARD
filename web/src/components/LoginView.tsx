@@ -1,13 +1,16 @@
 'use client';
 
 import React, { useState } from 'react';
+import { markActive } from '../lib/idle';
 import { getSupabaseClient } from '../lib/supabase';
 
 interface LoginViewProps {
+  /** Why the operator is here again, for example after five minutes without activity. */
+  notice?: string;
   onSignedIn: () => void;
 }
 
-export function LoginView({ onSignedIn }: LoginViewProps) {
+export function LoginView({ notice = '', onSignedIn }: LoginViewProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -19,6 +22,7 @@ export function LoginView({ onSignedIn }: LoginViewProps) {
     setBusy(true);
     try {
       const supabase = getSupabaseClient();
+      markActive(); // before the sign-in: the new session must not be taken for an old one
       const { error: signInError } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
       if (signInError) {
         setError(signInError.message);
@@ -42,6 +46,7 @@ export function LoginView({ onSignedIn }: LoginViewProps) {
           Sign in with your administrator account to manage business clients, technology packs, and access codes.
         </p>
 
+        {notice && !error && <p role="status">{notice}</p>}
         {error && (
           <div className="alert alert-error" role="alert">
             {error}

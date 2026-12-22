@@ -6,12 +6,16 @@ import type { AccessCode, AccessCodeCreated, BusinessClient, DistributionOption,
 import {
   LICENSE_LENGTHS, expiryFromDays, formatUtcDate, licenseLabel, orderFingerprint, parseDays, parseInstallations, setupEmail, supportReference,
 } from '../lib/issuance';
+import { useHoldSession } from '../lib/idle';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Toast, type ToastMessage } from './Toast';
 
 const BUILD_POLL_MS = 5000;
 /** A build goes on when the console cannot ask about it for a moment, so one failed check does not end the wait. */
 const BUILD_POLL_MAX_FAILURES = 12;
+/** The build server sleeps when nobody uses it. Waking up takes a minute or, at worst, about twenty. */
+const WAKE_RETRY_MS = 5000;
+const WAKE_LIMIT_MS = 25 * 60_000;
 type Choices = { auth: string; memory: string; secrets: string; deployment: string };
 const firstAvailable = (list?: DistributionOption[]) => list?.find((o) => o.available)?.id ?? '';
 const labelOf = (list: DistributionOption[] | undefined, id: string) => list?.find((o) => o.id === id)?.label ?? id;
@@ -50,12 +54,14 @@ export function CodesTab({ token }: CodesTabProps) {
   const [buildStatus, setBuildStatus] = useState<ReleaseBuildStatus | null>(null);
   const [buildNote, setBuildNote] = useState('');
   const [options, setOptions] = useState<DistributionOptions | null>(null);
+  const [waking, setWaking] = useState(false);
   const [choices, setChoices] = useState<Choices>({ auth: '', memory: '', secrets: '', deployment: '' });
   const [licenseDays, setLicenseDays] = useState(365);
   const [requestId, setRequestId] = useState('');
   const [createdCode, setCreatedCode] = useState<AccessCodeCreated | null>(null);
   const [copied, setCopied] = useState(false);
   const [emailCopied, setEmailCopied] = useState(false);
+  useHoldSession(buildingRelease || generating || createdCode !== null || (showWizard && waking));
   const buildPollRef = useRef<number | null>(null);
   // Snapshot of the order the one-time code belongs to, so it stays correct while a new wizard is edited.
   const [createdContext, setCreatedContext] = useState<{
@@ -108,16 +114,29 @@ export function CodesTab({ token }: CodesTabProps) {
   }, [cancelPendingPreview, stopBuildPoll]);
 
   const loadOptions = useCallback(async () => {
+    const gen = wizardGenRef.current;
+    const started = Date.now();
+    setOptions(null);
+    setWaking(true);
     try {
+      while (!(await api.distributionAwake(token).then((r) => r.awake, () => false))) {
+        if (wizardGenRef.current !== gen) return;
+        if (Date.now() - started > WAKE_LIMIT_MS) throw new Error('The build server did not wake up. Check InstaBox, then press "Load again".');
+        await new Promise((resolve) => window.setTimeout(resolve, WAKE_RETRY_MS));
+        if (wizardGenRef.current !== gen) return;
+      }
       const next = await api.distributionOptions(token);
+      if (wizardGenRef.current !== gen) return;
       setOptions(next);
       setChoices({
         auth: firstAvailable(next.auth), memory: firstAvailable(next.memory),
         secrets: firstAvailable(next.secrets), deployment: firstAvailable(next.deployment),
       });
     } catch (err) {
-      setOptions(null);
+      if (wizardGenRef.current !== gen) return;
       setError(err instanceof Error ? err.message : 'Unable to load the installation options.');
+    } finally {
+      if (wizardGenRef.current === gen) setWaking(false);
     }
   }, [token]);
 
@@ -666,7 +685,8 @@ export function CodesTab({ token }: CodesTabProps) {
                       ))}
                   </fieldset>
                 ))}
-              {!options && (
+              {!options && waking && <p role="status">The build server is waking up. This can take a few minutes; you can leave this page open.</p>}
+              {!options && !waking && (
                 <p role="status">
                   The installation options are not loaded.{' '}
                   <button type="button" className="btn btn-sm" onClick={() => { setError(''); void loadOptions(); }}>

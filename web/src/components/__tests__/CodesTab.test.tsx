@@ -9,6 +9,7 @@ vi.mock('../../lib/api', () => ({
     listPacks: vi.fn(),
     listInstallations: vi.fn(),
     releaseProfiles: vi.fn(),
+    distributionAwake: vi.fn(),
     distributionOptions: vi.fn(),
     startBuild: vi.fn(),
     getBuildStatus: vi.fn(),
@@ -80,6 +81,7 @@ beforeEach(() => {
   m.listPacks.mockResolvedValue(packs);
   m.listInstallations.mockResolvedValue([]);
   m.releaseProfiles.mockResolvedValue({ configured: true, profiles: [profile('default')] });
+  m.distributionAwake.mockResolvedValue({ awake: true });
   m.distributionOptions.mockResolvedValue(distribution);
 });
 
@@ -509,6 +511,26 @@ describe('a client\'s own images', () => {
     const text = writeText.mock.calls[0][0] as string;
     for (const part of ['npm install -g https://images.example.test/download/orkest-cli.tgz', 'orkest install', 'press Sign in', 'orkest open', SYNTHETIC_CODE, '1 year']) {
       expect(text).toContain(part);
+    }
+  });
+});
+
+describe('a sleeping build server', () => {
+  it('is waited for with a clear note instead of an error, and then the wizard goes on', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      m.distributionAwake.mockReset();
+      m.distributionAwake.mockResolvedValueOnce({ awake: false }).mockRejectedValueOnce(new Error('timeout')).mockResolvedValue({ awake: true });
+      await openWizard();
+      fireEvent.click(screen.getByRole('button', { name: /Next: Select Capabilities/ }));
+      expect(await screen.findByText(/build server is waking up/)).toBeTruthy();
+      expect(m.distributionOptions).not.toHaveBeenCalled();
+      await act(() => vi.advanceTimersByTimeAsync(11_000));
+      expect(await screen.findByLabelText('Sign-in')).toBeTruthy();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(m.distributionAwake).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

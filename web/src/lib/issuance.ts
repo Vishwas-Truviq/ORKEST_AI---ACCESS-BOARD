@@ -56,6 +56,7 @@ export function setupEmail(o: { client: string; capabilities: string[]; code: st
     '',
     '1. Install the Orkest command:',
     o.cliUrl ? `   npm install -g ${o.cliUrl}` : '   npm install -g <the orkest-cli.tgz file you received from Truviq>',
+    '   If this fails, our server is waking up. Wait 5 minutes and run it again.',
     '2. Install Orkest. It asks for the access code below and a few questions:',
     '   orkest install',
     '   It shows unseal keys once. Save them: you need them after every restart of the computer or of Docker.',

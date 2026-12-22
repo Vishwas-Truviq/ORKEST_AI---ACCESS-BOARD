@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from ..config import Settings, get_settings
 from ..deps import get_limiter, get_repo
 from ..repository import Repository
-from ..schemas import ActivateRequest, ActivateResponse, DistributionRequest, DistributionGrantRequest
+from ..schemas import ActivateRequest, ActivateResponse, DistributionBackup, DistributionRequest, DistributionGrantRequest
 from ..security import RateLimiter, opaque_id
 
 router = APIRouter(prefix="/api/v1", tags=["activation"])
@@ -103,3 +103,23 @@ def distribution_grant(body: DistributionGrantRequest, repo: Repository = Depend
         return repo.distribution_grant(body.activation_id)
     except PermissionError:
         raise HTTPException(403, "This installation is not authorized.") from None
+
+
+@router.post("/internal/distribution/backup", dependencies=[Depends(require_distribution_service)])
+def distribution_backup(body: DistributionBackup, repo: Repository = Depends(get_repo)) -> dict:
+    """Keeps a copy of the license server's own records (no usable code or key is in them). An older copy never replaces a newer one."""
+    try:
+        saved = repo.save_distribution_backup(body.seq, body.data)
+    except LookupError:
+        raise HTTPException(503, "Backups are not set up: run migration 0006.") from None
+    if not saved:
+        raise HTTPException(409, "A newer backup is already stored.")
+    return {"saved": True}
+
+
+@router.post("/internal/distribution/backup-latest", dependencies=[Depends(require_distribution_service)])
+def distribution_backup_latest(repo: Repository = Depends(get_repo)) -> dict:
+    try:
+        return repo.latest_distribution_backup() or {"seq": 0, "data": None}
+    except LookupError:
+        raise HTTPException(503, "Backups are not set up: run migration 0006.") from None

@@ -5,11 +5,11 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from psycopg.errors import UniqueViolation
+from psycopg.errors import UndefinedTable, UniqueViolation
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-from .repository import DUPLICATE_REQUEST_MESSAGE, DuplicateRequestError, license_end, license_state, new_license_end
+from .repository import BACKUPS_KEPT, DUPLICATE_REQUEST_MESSAGE, DuplicateRequestError, license_end, license_state, new_license_end
 from .security import (
     compute_audit_hash,
     generate_access_code,
@@ -842,3 +842,35 @@ class PostgresRepository:
                 GROUP BY c.id
             """)
             return [{"client_id": str(r["client_id"]), "capabilities": r["capabilities"], "profile": r["release_profile"]} for r in cur.fetchall()]
+
+    def save_distribution_backup(self, seq: int, data: str) -> bool:
+        """False when a newer copy is stored: an emptied license server must not push out the good copy. LookupError when migration 0006 was not run."""
+        try:
+            with self.pool.connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO public.license_server_backups (seq, data)
+                    SELECT %(seq)s, %(data)s
+                    WHERE NOT EXISTS (SELECT 1 FROM public.license_server_backups WHERE seq > %(seq)s)
+                    ON CONFLICT (seq) DO UPDATE SET data = EXCLUDED.data, created_at = now()
+                    """,
+                    {"seq": seq, "data": data},
+                )
+                saved = cur.rowcount == 1
+                if saved:
+                    cur.execute(
+                        "DELETE FROM public.license_server_backups WHERE seq NOT IN (SELECT seq FROM public.license_server_backups ORDER BY seq DESC LIMIT %s)",
+                        (BACKUPS_KEPT,),
+                    )
+                return saved
+        except UndefinedTable:
+            raise LookupError("license_server_backups") from None
+
+    def latest_distribution_backup(self) -> dict[str, Any] | None:
+        try:
+            with self.pool.connection() as conn, conn.cursor() as cur:
+                cur.execute("SELECT seq, data FROM public.license_server_backups ORDER BY seq DESC LIMIT 1")
+                row = cur.fetchone()
+                return {"seq": row["seq"], "data": row["data"]} if row else None
+        except UndefinedTable:
+            raise LookupError("license_server_backups") from None

@@ -85,6 +85,12 @@ class Repository(Protocol):
     def distribution_grant(self, activation_id: str) -> dict[str, Any]: ...
     def distribution_license(self, activation_id: str) -> dict[str, Any]: ...
     def open_codes(self) -> list[dict[str, Any]]: ...
+    def save_distribution_backup(self, seq: int, data: str) -> bool: ...
+    def latest_distribution_backup(self) -> dict[str, Any] | None: ...
+
+
+#: How many copies of the license server's records are kept.
+BACKUPS_KEPT = 30
 
 
 class InMemoryRepository:
@@ -102,6 +108,7 @@ class InMemoryRepository:
         self.code_caps: dict[str, list[str]] = {}
         self.installations: dict[str, dict[str, Any]] = {}
         self.audit_logs: list[dict[str, Any]] = []
+        self.backups: dict[int, str] = {}
         if seed_packs:
             self._seed_default_packs()
 
@@ -690,3 +697,14 @@ class InMemoryRepository:
                 "profile": code.get("release_profile", "default"),
             })
         return out
+
+    def save_distribution_backup(self, seq: int, data: str) -> bool:
+        if self.backups and seq < max(self.backups):
+            return False
+        self.backups[seq] = data
+        for old in sorted(self.backups)[:-BACKUPS_KEPT]:
+            del self.backups[old]
+        return True
+
+    def latest_distribution_backup(self) -> dict[str, Any] | None:
+        return {"seq": max(self.backups), "data": self.backups[max(self.backups)]} if self.backups else None
